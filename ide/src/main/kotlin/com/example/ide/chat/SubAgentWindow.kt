@@ -682,9 +682,9 @@ private fun SubAgentMessageList(
      */
     var pinnedToBottom by remember(listState) { mutableStateOf(false) }
     // 尾条是流式回复时，文本长度变化也要跟随滚动，否则新 token 会跑到视口外。
-    // 取原始条目里的最后一段回答：orderedItems 的重排不会改变「谁是最后一段」。
-    val tailLength = (model.items.lastOrNull { it is UiItem.Assistant } as? UiItem.Assistant)?.text
-        ?.length ?: 0
+    // 取原始条目里的最后一段回答 / 思考：orderedItems 的重排不会改变「谁是最后一段」。
+    // 展开的思考块同样只长高不增条目（见 [tailGrowthOf]）。
+    val tailLength = tailGrowthOf(model.items)
     // 贴底：交给共享实现——它先等末项测出来，再按位置推进与否判断是否真的到底。
     val scrollToBottom: suspend () -> Unit = { listState.scrollToTrueBottom(lastUnitIndex) }
     // 视口高度是第一帧布局之后才有的值：把它变成非零当作「布局就绪」，
@@ -823,3 +823,4 @@ private fun SubAgentFooter(model: SubAgentChatModel, listState: LazyListState) {
         ContextProgressRing(model.usage)
     }
 }
+

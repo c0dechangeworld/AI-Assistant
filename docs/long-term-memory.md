@@ -45,44 +45,20 @@ data class MemoryItem(
 - `update` 带乐观锁：页面传入打开编辑时的 `updatedAt`，若条目在此期间被提炼合并过就返回 `Conflict` 而不覆盖，条目被删则返回 `Missing`；
 - `getState()` 交给平台的是深拷贝，序列化遍历期间提炼可以继续追加，不会触发 `ConcurrentModificationException`。
 
-## 4. 注入位置：`turn_context`，不放 system
+## 4. 不再注入 `turn_context`
 
-记忆作为 `<turn_context>` 的最后一个字段发送：
+`<turn_context>` 里的 `Long-term Memory` 字段已移除：`TurnContextBuilder.render()` 不再接收
+`memory` 参数，`ConversationContextBuilder.assemble()` 也不再取 `LongTermMemory.lines()`。
 
-```
-<turn_context>
-- Mode: craft
-...
-- Mentioned Files:
-  - ide/src/main/kotlin/...
-- Long-term Memory:
-  - 上下文预算：预留回复 token 固定 1024，超预算时按整轮折叠最老的历史
-</turn_context>
-```
+原因：记忆每轮都随用户消息带上，却可能被中途写入，既占用户消息预算，又让「本轮现场」
+多出一块与 IDE 状态无关的内容；记忆目前只在设置页查看与维护。
 
-三条硬约束：
+记忆数据本身仍完整保留（存储、设置页、`memory_write` 工具、自动提炼），只是不再自动进入提示词。
 
-1. **不进静态 SystemMessage**：记忆可能在对话中途被写入，放进 system 会让整段前缀逐字节变化，此后每轮都从断点重新计费。放进当轮快照后，改动只影响新增的那条用户消息。
-2. **随消息入历史**：历史只追加不重写，旧轮次里的记忆快照保持原样（和 Active File / Dirty Files 一样属于「本轮现场」）。
-3. **为空整段省略**：未启用、没有记忆、或该项目没有匹配项时，字段不出现。
+## 5. 注入上限（暂不生效）
 
-调用链：
-
-```text
-ChatComposePanel.send()
-  → ConversationContextBuilder.assemble()
-      → TurnContextBuilder.render(..., memory = LongTermMemory.lines(project?.basePath))
-```
-
-`TurnContextBuilder.build(project)` 的默认值同样取当前项目的记忆，因此设置页的「本轮上下文」预览与真实请求一致。
-
-## 5. 注入上限
-
-`LongTermMemory` 里两个常量：`MAX_ITEMS = 20`、`MAX_CHARS = 4000`。
-
-- 每行 `标题：内容`，正文压成单行（跨行会被模型当成多条记忆）；
-- 超出上限时按列表顺序截断，剩余条目本轮不发送；
-- 这些 token 计入用户消息预算，超预算时由 `ContextPolicy` 按整轮折叠，不会额外占用预留回复额度。
+`LongTermMemory` 里的 `MAX_ITEMS = 20`、`MAX_CHARS = 4000` 仍保留在渲染器中，
+当前没有注入调用方，恢复注入时需要重新评估上限。
 
 ## 6. 写入路径一：设置页
 
@@ -179,18 +155,20 @@ MemoryExtractor.extractAsync(project.basePath, event.summary)
 
 - `ide/src/main/kotlin/com/example/ide/settings/MemorySettings.kt` — 数据模型、归属过滤、`upsert`
 - `ide/src/main/kotlin/com/example/ide/settings/MemoryConfigurable.kt` — 设置页（列表 / 编辑 / 开关）
-- `ide/src/main/kotlin/com/example/ide/context/LongTermMemory.kt` — 注入行渲染与上限
+- `ide/src/main/kotlin/com/example/ide/context/LongTermMemory.kt` — 记忆行渲染与上限（当前无调用方）
 - `ide/src/main/kotlin/com/example/ide/context/MemoryExtractor.kt` — 摘要后的提炼请求与解析
 - `ide/src/main/kotlin/com/example/ide/tools/MemoryWriteTool.kt` — `memory_write` 工具（对话中即时写入）
 - `ide/src/main/kotlin/com/example/ide/tools/PsiTools.kt` — 工具注册入口
-- `ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt` — `Long-term Memory` 字段
-- `ide/src/main/kotlin/com/example/ide/context/ConversationContextBuilder.kt` — 组装入口（按项目取记忆）
+- `ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt` — `<turn_context>` 渲染（已不含记忆字段）
+- `ide/src/main/kotlin/com/example/ide/context/ConversationContextBuilder.kt` — 请求组装入口
 - `ide/src/main/kotlin/com/example/ide/chat/ChatComposePanel.kt` — 摘要事件的接线
 - `core/src/main/kotlin/com/example/core/context/HistorySummarizer.kt` — 摘要触发口径
 
 ## 13. 验证
 
 - `./gradlew :ide:compileKotlin`、`./gradlew :ide:buildPlugin` 通过。
-- 手工：新增一条项目记忆 → 在该项目发问，`设置 → 提示词 → 本轮上下文` 中出现 `Long-term Memory` 字段；切到另一个项目，该字段不含这条记忆。
+- 手工：新增一条项目记忆 → `设置 → 提示词 → 本轮上下文` 预览中不应再出现 `Long-term Memory` 字段。
 - 手工：长对话触发摘要后，等待一次提炼请求完成，设置页出现该项目的记忆；关闭「自动提炼记忆」后不再产生新条目。
-- 手工：对模型说「记住：本项目用 corretto-17」→ 出现 `memory_write` 调用卡片，设置页新增一条归属当前项目的记忆；下一轮对话的 `Long-term Memory` 里出现它。关闭总开关后再试，工具返回「已关闭，本次未写入」。
+- 手工：对模型说「记住：本项目用 corretto-17」→ 出现 `memory_write` 调用卡片，设置页新增一条归属当前项目的记忆；下一轮请求里不再自动带上它。关闭总开关后再试，工具返回「已关闭，本次未写入」。
+
+

@@ -69,8 +69,6 @@ object ConversationContextBuilder {
         )
         // 项目规则（AGENTS.md / CLAUDE.md / .cursorrules）拼在静态提示词之后：
         // 内容稳定时 system 前缀逐轮一致，不影响缓存；改了规则才会断开一次。
-        // 长期记忆不放这里（见 [LongTermMemory]）：它会在对话中途被写入，放在 system 里
-        // 每次写入都会让整段前缀失效，所以作为当轮 turn_context 的一个字段发送。
         val systemMessage = SystemPromptBuilder.buildMessage(settings, project)?.let { base ->
             val rules = ProjectRules.load(project)
             if (rules.isNullOrBlank()) {
@@ -84,9 +82,6 @@ object ConversationContextBuilder {
             options = options,
             editor = editorSnapshot ?: TurnContextBuilder.captureEditor(project, options),
             git = TurnContextBuilder.captureGit(project?.basePath),
-            // 记忆随本轮快照写入历史：之后旧消息不再改动，前缀缓存不会被记忆的更新打断。
-            // 只带全局记忆与归属当前项目的记忆，换项目不会串味。
-            memory = LongTermMemory.lines(project?.basePath),
         )
         val userMessage = Message.user(withTurnContext(turnContext, withInputNote(userInput, inputNote)), images)
         // 摘要排在静态规约之后、历史之前：它替代的正是历史的前一段，
@@ -190,3 +185,5 @@ object ConversationContextBuilder {
         else -> "craft"
     }
 }
+
+

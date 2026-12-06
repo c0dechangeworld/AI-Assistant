@@ -477,16 +477,23 @@ internal fun SessionTabs(model: ChatModel) {
     val scope = rememberCoroutineScope()
     // 溢出下拉的展开态；指向箭头按钮自身，弹层贴着它右边缘展开。
     var overflowOpen by remember { mutableStateOf(false) }
-    // 被横向挡住的会话下标（升序）。空 = 没有溢出，箭头不出现。
+    // 没能完整显示的会话下标（升序）。空 = 没有溢出，箭头不出现。
     // 用 derivedStateOf 而不是直接读 layoutInfo：滚动时 layoutInfo 每帧都变，
-    // 而这里只关心「哪些下标不在可见范围内」，结果不变就不该触发重组。
+    // 而这里只关心「哪些标签被挡住」，结果不变就不该触发重组。
+    //
+    // 判据是「右边缘是否完整落在视口内」，不是「是否出现在 visibleItemsInfo 里」：
+    // 只露出左半截的标签同样在 visibleItemsInfo 中，但它的 × 在右端、已被视口裁掉，
+    // 按后者判定会让它既没有 × 也不进下拉——正是这个组合造成的「关不掉」。
     val hiddenIndices by remember(model.sessions.size) {
         derivedStateOf {
-            val visible = tabsState.layoutInfo.visibleItemsInfo
-            if (visible.isEmpty()) {
+            val info = tabsState.layoutInfo
+            if (info.visibleItemsInfo.isEmpty()) {
                 emptyList()
             } else {
-                val shown = visible.mapTo(HashSet()) { it.index }
+                val shown = info.visibleItemsInfo
+                    // 左侧被裁掉不影响 ×（× 贴在标签右端），只有右端越界才算被挡住。
+                    .filter { it.offset + it.size <= info.viewportEndOffset }
+                    .mapTo(HashSet()) { it.index }
                 model.sessions.indices.filter { it !in shown }
             }
         }
@@ -576,6 +583,9 @@ internal fun SessionTabs(model: ChatModel) {
                             )
                             Spacer(Modifier.width(6.dp))
                         }
+                        // 必须带 weight：Row 先量非 weight 子项，标题不定宽就会把整行吃满，
+                        // 排在它后面的 × 只拿到 0 宽——长标题标签因此完全看不到关闭按钮。
+                        // fill = false 让短标题只占自身宽度，× 仍然紧跟标题而不是被推到行尾。
                         BasicText(
                             text = tabTitle(session.title),
                             style = TextStyle(
@@ -585,6 +595,7 @@ internal fun SessionTabs(model: ChatModel) {
                             ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Spacer(Modifier.width(6.dp))
                         SessionTabCloseButton {
@@ -631,7 +642,7 @@ internal fun SessionTabs(model: ChatModel) {
             Box {
                 ScrollNavButton(
                     svg = ComposerIcons.CHEVRON_DOWN,
-                    hint = "还有 ${hiddenIndices.size} 个会话未显示",
+                    hint = "还有 ${hiddenIndices.size} 个会话未完整显示",
                     enabled = true,
                     onClick = { overflowOpen = !overflowOpen },
                 )
@@ -651,6 +662,9 @@ internal fun SessionTabs(model: ChatModel) {
                             // 用户会以为点击没生效（标题栏、消息区都变了，却找不到那个标签）。
                             scope.launch { tabsState.animateScrollToItem(index) }
                         },
+                        // 关掉一个会话后下拉保持展开：被挡住的往往是一整排，
+                        // 逐个关时不该每关一个就重新点一次箭头。
+                        onClose = { index -> model.closeSession(index) },
                     )
                 }
             }
@@ -661,8 +675,9 @@ internal fun SessionTabs(model: ChatModel) {
 /**
  * 「还有 N 个会话」的下拉。
  *
- * 只列当前被横向挡住的那些：全部会话都摆出来，等于把标签栏重画一遍，
- * 而这里要回答的恰恰是「我看不见的那几个是哪些」。
+ * 只列当前没能完整显示的会话：全部会话都摆出来，等于把标签栏重画一遍，
+ * 而这里要回答的恰恰是「我看不全的那几个是哪些」。
+ * 包括被视口裁掉右半截的标签——它的 × 在右端，被挡住时和完全在屏幕外一样点不到。
  */
 @Composable
 internal fun SessionOverflowMenu(
@@ -671,6 +686,7 @@ internal fun SessionOverflowMenu(
     activeIndex: Int,
     onDismiss: () -> Unit,
     onPick: (Int) -> Unit,
+    onClose: (Int) -> Unit,
 ) {
     ComposerPopup(
         anchorWidth = 0,
@@ -689,6 +705,8 @@ internal fun SessionOverflowMenu(
             PopupItem(
                 text = title,
                 selected = index == activeIndex,
+                // 下拉里的会话同样要能关：标签被挡在滚动区外时，标签上的 × 根本点不到。
+                trailing = { SessionCloseGlyph { onClose(index) } },
                 onClick = { onPick(index) },
             )
         }
@@ -705,24 +723,37 @@ internal fun SessionOverflowMenu(
  */
 @Composable
 internal fun SessionTabCloseButton(onClick: () -> Unit) {
+    TooltipBox("关闭会话") {
+        SessionCloseGlyph(onClick)
+    }
+}
+
+/**
+ * 关闭按钮的视觉与热区本体（不带提示），标签页与「还有 N 个会话」下拉共用。
+ *
+ * 原来是一个 12sp 的「×」字形，热区只有字形本身（约 8×14dp），鼠标稍偏就点不中。
+ * 这里改成固定 16dp 的方框：热区是方框整块，图标仍按 10dp 绘制，
+ * 视觉大小与原来的「×」基本一致，不会让标签看起来变重。
+ * 按钮常驻（浏览器标签式），悬停时补浅底并把图标提亮。
+ */
+@Composable
+internal fun SessionCloseGlyph(onClick: () -> Unit) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    TooltipBox("关闭会话") {
-        Box(
-            Modifier
-                .size(16.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(if (hovered) chipBackground else Color.Transparent)
-                .hoverable(interaction)
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center,
-        ) {
-            SvgGlyph(
-                svg = ActionIcons.CLOSE,
-                size = 11.dp,
-                tint = if (hovered) textPrimary else textMuted,
-            )
-        }
+    Box(
+        Modifier
+            .size(16.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (hovered) chipBackground else Color.Transparent)
+            .hoverable(interaction)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        SvgGlyph(
+            svg = ActionIcons.CLOSE,
+            size = 11.dp,
+            tint = if (hovered) textPrimary else textMuted,
+        )
     }
 }
 
@@ -788,3 +819,23 @@ internal suspend fun LazyListState.scrollToTrueBottom(lastIndex: Int) {
         withFrameNanos { }
     }
 }
+
+/**
+ * 消息流尾部「还在长高」的那段内容的长度，用作跟随贴底 effect 的重启键。
+ *
+ * 只统计正文会漏掉深度思考：思考块逐 token 增长，但列表条目数与条目对象都不变，
+ * 展开态下它的高度一直在长，跟随 effect 不重启就再也贴不到底——看起来就是「输出不滚动」。
+ * 折叠的思考块只露一行标题，高度不随文本变，不参与判定，免得每次 flush 都白滚一遍。
+ *
+ * 取「最后一条正文 / 思考」而不是严格最后一条：工具卡可能排在其后，取到的是已完成的那段，
+ * 长度恒定，不会误触发。
+ */
+internal fun tailGrowthOf(items: List<UiItem>): Int {
+    val tail = items.lastOrNull { it is UiItem.Assistant || it is UiItem.Thinking } ?: return 0
+    return when (tail) {
+        is UiItem.Assistant -> tail.text.length
+        is UiItem.Thinking -> if (tail.expanded) tail.text.length else 0
+        else -> 0
+    }
+}
+

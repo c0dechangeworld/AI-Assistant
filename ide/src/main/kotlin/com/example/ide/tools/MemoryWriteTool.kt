@@ -23,10 +23,10 @@ import com.intellij.openapi.project.Project
  */
 @ToolMeta(
     name = "memory_write",
-    description = "把一条跨会话有效的结论写进长期记忆，后续对话会自动带上（同标题自动合并）。" +
+    description = "把一条跨会话有效的结论写进长期记忆，供设置页查看与维护（同标题自动合并）。" +
         "适用于：项目约定、架构决策及其原因、踩过的坑、稳定的用户偏好、环境事实（命令、路径规则）。" +
         "不适用于：一次性的任务进度、临时文件、未经验证的猜测、密钥等敏感信息、用户要求忘却的内容。" +
-        "同一主题复用同一个 title，只写结论不写过程；已经出现在 `Long-term Memory` 里的不要再写一遍。",
+        "同一主题复用同一个 title，只写结论不写过程；已经记录过的不要再写一遍。",
     icon = ToolIcons.MEMORY,
     params = [
         ToolParam(
@@ -101,7 +101,7 @@ class MemoryWriteTool(private val project: Project) {
             // 合并只保留最新 2 条子句，旧结论会被丢掉：回显最终正文，
             // 模型才能发现自己的新结论挤掉了旧结论，改用一个更细的标题重写。
             if (merged) appendLine("合并后正文：${saved.content}")
-            append("后续对话会在 `Long-term Memory` 里自动带上，不必重复写入，也不必在回答里复述这条记忆。")
+            append("记忆已保存，可在「设置 → 记忆」里查看与维护，不必重复写入。")
             if (otherScope != null) {
                 val where = if (otherScope.projectBasePath.isBlank()) "全局" else "另一个项目"
                 append("\n注意：$where 处已有一条同名记忆，两条都会生效；若内容重复请在「设置 → 记忆」里合并。")
@@ -127,3 +127,4 @@ class MemoryWriteTool(private val project: Project) {
         val KEYWORD_SEPARATOR = Regex("[\\s,，、;；]+")
     }
 }
+

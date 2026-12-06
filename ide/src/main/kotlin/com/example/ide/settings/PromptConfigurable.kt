@@ -372,7 +372,7 @@ private fun describeRulesFile(path: String): String {
 }
 
 /**
- * 完整示例：包含当前环境里可能缺失的 Git Branch、Mentioned Files 与 Long-term Memory，
+ * 完整示例：包含当前环境里可能缺失的 Git Branch 与 Mentioned Files，
  * 用于说明字段顺序与取值格式，与实际生成结果无关。
  *
  * Diagnostics Caveat / First Step Strategy 只在「无法解析符号」类诊断存在时出现，
@@ -397,8 +397,6 @@ private val TurnContextExample = """
     ```
     - Mentioned Files:
       - ide/src/main/kotlin/com/example/ide/context/TurnContextBuilder.kt
-    - Long-term Memory:
-      - 上下文预算：预留回复 token 固定 1024，超预算时按整轮折叠最老的历史
     </turn_context>
 """.trimIndent()
 
@@ -438,3 +436,4 @@ private fun TurnContextPreview() {
     }
     ReadOnlyBlock(generated.ifBlank { "正在生成…" })
 }
+
