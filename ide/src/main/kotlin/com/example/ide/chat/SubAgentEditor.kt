@@ -121,7 +121,19 @@ object SubAgentTranscriptOpener {
      */
     private val userOpened = ConcurrentHashMap.newKeySet<String>()
 
-    fun open(project: Project, transcriptId: String, type: String? = null, auto: Boolean = false) {
+    fun open(
+        project: Project,
+        transcriptId: String,
+        type: String? = null,
+        auto: Boolean = false,
+        /**
+         * 是否把焦点切到这一页。
+         *
+         * 派发（用户刚发起的一次显式动作）默认抢焦点；Plan 模式的执行节点每一步会自动开一页，
+         * 抢焦点会不停把用户从主对话里拽走，那种场景传 false：页签照开，但留在后台。
+         */
+        focus: Boolean = true,
+    ) {
         if (transcriptId.isBlank()) return
         // 手动打开（卡片、胶囊、历史）一律记账；只有自动打开的那一页才允许被 close 收走。
         if (!auto) userOpened += transcriptId
@@ -134,7 +146,7 @@ object SubAgentTranscriptOpener {
             SubAgentVirtualFile(transcriptId, tabNameOf(project, transcriptId, type), type?.takeIf { it.isNotBlank() })
                 .also { files[transcriptId] = it }
         }
-        FileEditorManager.getInstance(project).openFile(file, true)
+        FileEditorManager.getInstance(project).openFile(file, focus)
     }
 
     /**

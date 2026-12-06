@@ -7,8 +7,10 @@ import com.example.core.agent.PlanSnapshot
 import com.example.core.agent.ReActAgent
 import com.example.core.agent.orchestrator.PlanAndExecuteAgent
 import com.example.core.agent.orchestrator.PlanAndExecuteState
+import com.example.core.agent.orchestrator.SubAgentSessionHooks
 import com.example.core.agent.subagent.SubAgentContext
 import com.example.core.agent.subagent.SubAgentDispatcher
+import com.example.core.agent.subagent.SubAgentType
 import com.example.core.context.ContextPolicy
 import com.example.core.llm.LlmClient
 import com.example.core.llm.LlmClients
@@ -18,6 +20,7 @@ import com.example.core.session.ChatSessionStore
 import com.example.core.session.SessionPlan
 import com.example.core.tool.ToolRegistry
 import com.example.ide.chat.SubAgentSessionService
+import com.example.ide.chat.SubAgentTranscriptOpener
 import com.example.ide.context.SystemPromptBuilder
 import com.example.ide.session.ChatSessionStoreService
 import com.example.ide.settings.LlmSettings
@@ -25,6 +28,7 @@ import com.example.ide.tools.CommandGuards
 import com.example.ide.tools.IdeToolContext
 import com.example.ide.tools.watchFileChanges
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.project.Project
 
@@ -161,6 +165,30 @@ class AgentPoolService(private val project: Project) : Disposable {
                         onPlanChanged = { snapshot ->
                             if (sessionId != null) store.writePlan(sessionId, snapshot.toSessionPlan())
                         },
+                        // 节点会话与 dispatch_subagent 走同一套出口：落盘、刷子代理窗口、
+                        // 失败原因回传。不接的话，Plan 模式下子代理只在主对话里留下一段
+                        // 转发文本，重启后连「它读过什么」都找不回来。
+                        sessionHooks = SubAgentSessionHooks(
+                            onStarted = { session ->
+                                sessions.attachSession(owner, session)
+                                // 只有执行会话开窗：规划/重规划的过程已经在主对话流里，计划本身有卡片可看；
+                                // 执行会话要改文件，用户需要能实时看到它在动什么。跑完由服务收走。
+                                // focus = false：Plan 每一步都自动开一页，抢焦点会把用户从主对话拽走。
+                                if (session.type == SubAgentType.EXECUTOR) {
+                                    val type = session.type.id
+                                    ApplicationManager.getApplication().invokeLater {
+                                        SubAgentTranscriptOpener.open(
+                                            project, session.id, type, auto = true, focus = false,
+                                        )
+                                    }
+                                }
+                            },
+                            onEvent = { session, event ->
+                                // Plan 的执行节点可以改文件，「只读」标记恒为 false（同 attachSession）。
+                                sessions.onDispatchEvent(owner, parentReadOnly = false, session, event)
+                            },
+                            onClosed = { session -> sessions.onDispatchClosed(session) },
+                        ),
                     ),
                     subAgents,
                 )

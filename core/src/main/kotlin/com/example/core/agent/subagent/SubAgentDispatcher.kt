@@ -87,13 +87,37 @@ class SubAgentDispatcher(
         } catch (e: Exception) {
             return SubAgentResult.failed(request.type, "子代理执行失败：${e.message ?: e.javaClass.simpleName}")
         }
+        var result: SubAgentResult? = null
         return try {
             session.stream { event -> onSessionEvent(session, event) }
-            strategy.report(session.trace)
+            // 失败时只有 Error 事件、没有 Complete：直接交给策略只会得到「没有结论」的通用说法，
+            // 真实原因（HTTP 状态码、超时秒数）必须原样带回主线，编排器才知道该重试还是换策略。
+            // 已经落地的改动照旧随失败一起交回：子代理可能改了两个文件才在第三步崩掉。
+            val failure = session.trace.failure
+            if (failure != null) {
+                SubAgentResult(
+                    type = request.type,
+                    ok = false,
+                    steps = session.trace.steps,
+                    changedFiles = session.trace.changedFiles.values.toList(),
+                    changes = session.trace.fileChanges.values.toList(),
+                    verifications = session.trace.verifications.toList(),
+                    failure = "子代理执行失败：$failure",
+                ).also { result = it }
+            } else {
+                strategy.report(session.trace).also { result = it }
+            }
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            // 取消不是失败：原样抛给上层，由它按「已取消」收尾（见 ReActAgent 的 catch）。
+            throw cancel
         } catch (e: Exception) {
             // 子代理内部的失败不能把编排器那一轮一起崩掉：把原因带回主线，它还能换策略继续。
             SubAgentResult.failed(request.type, "子代理执行失败：${e.message ?: e.javaClass.simpleName}")
+                .also { result = it }
         } finally {
+            // 先把原因挂回会话，再通知宿主收尾：窗口的错误行与失败通知都靠这个字段，
+            // 否则它们只能拿到 null，用户看到的是「跑完了」而不是「为什么没跑成」。
+            result?.failure?.let { session.markFailed(it) }
             onSessionClosed(session)
         }
     }

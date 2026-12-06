@@ -245,16 +245,20 @@ class ReActAgent(
         onToken: (String) -> Unit,
     ): AgentResult {
         var result: AgentResult? = null
+        var failure: String? = null
         runBlocking {
             runStream(messages).collect { event ->
                 when (event) {
                     is AgentStreamEvent.Token -> onToken(event.text)
                     is AgentStreamEvent.Complete -> result = event.result
+                    is AgentStreamEvent.Error -> failure = event.message
                     else -> Unit
                 }
             }
         }
-        return result ?: AgentResult(messages.toList(), "", 0)
+        // 失败不能静默成「0 步、空回答」：阻塞式调用方（评测、脚本）会把空结果当成正常收尾，
+        // 于是一次模型报错看起来像「模型什么都没说」。
+        return result ?: throw IllegalStateException(failure ?: "模型没有返回结果（流没有收尾事件）")
     }
 
     override fun runStream(
@@ -1171,8 +1175,16 @@ class ReActAgent(
             if (call.name != RUN_COMMAND_TOOL) continue
             val command = argString(call.arguments, COMMAND_ARG)?.trim().orEmpty()
             if (command.isEmpty()) continue
-            // 判据抛异常时按「没命中」处理：宿主守卫出错不该让整轮对话失败。
-            val reason = runCatching { guard(command) }.getOrNull() ?: continue
+            // 判据抛异常时按「危险」处理：放行一条本该人工确认的命令，代价远大于多问一次。
+            // 取消必须原样抛出，不能被这里的兜底吞掉。
+            val reason = try {
+                guard(command)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                "命令守卫判定失败（${e.message ?: e.javaClass.simpleName}）：按危险命令处理，请人工确认"
+            }
+            if (reason == null) continue
             checkCanceled()
             val request = CommandApprovalRequest(
                 id = call.id.ifBlank { "cmd-$index-${System.nanoTime()}" },

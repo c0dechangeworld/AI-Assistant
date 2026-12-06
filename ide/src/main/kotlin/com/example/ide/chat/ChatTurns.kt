@@ -53,6 +53,15 @@ import kotlinx.coroutines.runBlocking
 /** Agent 通过 [AgentStreamEvent.Error] 报上来的失败；复用 catch 块统一落盘和出气泡。 */
 private class AgentReportedError(message: String) : Exception(message)
 
+/**
+ * 已发出、还没回执的工具调用。
+ *
+ * [callId] 与界面配对用的 key 分开存：模型的 tool_call 可能没有 id，界面要按
+ * `name#round` 这种合成键把卡片与事件对上，但**落盘必须用真实 id**——
+ * 历史重建只按 assistant 声明的 toolCallId 找结果，写进合成键等于把这条回执弄丢。
+ */
+private class PendingTool(val name: String, val arguments: String, val callId: String)
+
 // ---------------------------------------------------------------------------
 // 发送管线：入队 → 起跑 → 流式消费一轮的全部事件
 // ---------------------------------------------------------------------------
@@ -145,6 +154,71 @@ internal fun ChatModel.send() {
     startNextTurn(session)
 }
 
+/**
+ * 重试一轮：把这一轮最初的那条提问原样再发一次。
+ *
+ * 锚点是从失败收尾提示上点下来的（见 [AnswerMetaRow] 的「重试」）：从它往前找最近一条
+ * 开启新一轮的提问，正文、图片与引用路径都按发送那一刻的快照还原。
+ *
+ * 不复用原来的队列项：那一轮已经跑完，历史里也留下了它的提问与收尾提示；
+ * 重发就是再发一次同样的请求，与用户重新敲一遍完全等价——历史只追加，
+ * 前缀缓存与「界面 === 磁盘」两件事都不用特殊处理。新请求插到队首，点了就能跑。
+ */
+internal fun ChatModel.retryTurn(anchor: UiItem) {
+    val session = activeSession
+    if (session.generating) {
+        notify("当前会话正在生成回复，请先停止再重试")
+        return
+    }
+    // 正停在一张提问卡上等回答：重发旧的一轮会把这张卡变成「已回答」，用户就无法再答它了。
+    if (awaitingAnswer(session)) {
+        notify("请先回答当前问题，再重试这一轮")
+        return
+    }
+    val index = session.items.indexOfFirst { it === anchor }
+    if (index < 0) return
+    val owner = session.items.subList(0, index + 1)
+        .lastOrNull { it is UiItem.User } as? UiItem.User
+        ?: return
+    // 这一段是「对提问卡的回答」：重放它需要把那张卡退回待答状态，而卡片早已结算，
+    // 语义会变成一条普通新提问（计划续做、折叠都跟着错）。这里说清楚，别静默发错东西。
+    if (owner.answering) {
+        notify("这一轮包含对提问的回答，重试请在提问卡上重新选择，或直接再问一句")
+        return
+    }
+    if (owner.text.isBlank() && owner.images.isEmpty()) return
+    if (LlmSettings.getInstance().settings.getActiveModel().apiKey.isBlank()) {
+        notify("请先在设置中配置模型 API Key")
+        return
+    }
+    // 编辑器现场重新采一次：重发的是同一句话，但用户可能已经切了文件、换了选区。
+    // 不用 [editorSnapshotWith]：输入框里待发送的选区属于下一条草稿，不该混进这次重发。
+    val liveSnapshot = TurnContextBuilder.captureEditor(
+        project,
+        TurnContextBuilder.Options(mode = ConversationContextBuilder.normalizeMode(mode)),
+    )
+    val turn = QueuedTurn(
+        id = nextQueuedTurnId++,
+        text = owner.text,
+        images = owner.images,
+        imageLabels = owner.imageLabels,
+        mode = mode,
+        answersAskUser = false,
+        answerCallId = null,
+        mentionResolution = owner.mentionPaths,
+        mentionNames = owner.mentions,
+        editorSnapshot = liveSnapshot,
+    )
+    // 插到队首：用户点的是「重试这一轮」，不是「再排一条」。停在队尾会让前面那些
+    // 更早的排队项先跑，看起来像点了没反应。
+    session.queue.add(0, turn)
+    // 用户点重试就是要它跑：两种暂停到此为止（等回答那种已在上面拒掉了）。
+    session.pausedForAnswer = false
+    session.queuePausedByStop = false
+    persistUiState(session)
+    scrollToBottomTick++
+    startNextTurn(session)
+}
 
 
 /**
@@ -294,6 +368,9 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
     // 仍然走 runProcess：平台内部的 checkCanceled 读到的就是这份 indicator，
     // 停止按钮的 indicator.cancel() 语义与之前完全一致。
     val indicator = ProgressIndicatorBase()
+    // 整轮看门狗要能看见「子代理还在动」：它的事件走自己的会话，不进本条事件流。
+    // 服务在 EDT 上取一次，后台线程只读它维护的时间戳（见下面的 watchdog）。
+    val subAgents = SubAgentSessionService.getInstance(project)
     ApplicationManager.getApplication().executeOnPooledThread {
         ProgressManager.getInstance().runProcess({
             // 取消句柄挂在会话上：切到别的标签页也能停掉自己那一轮。
@@ -324,7 +401,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             session.turnRecorder = recorder
             val roundThinking = StringBuilder()
             val roundContent = StringBuilder()
-            val pendingTools = mutableMapOf<String, Pair<String, String>>()
+            val pendingTools = mutableMapOf<String, PendingTool>()
             // 还在飞的派发调用数：>0 时状态行显示「子代理执行中」（见 AgentPhase.RunningSubAgent）。
             var dispatchesRunning = 0
             var round = roundBase + 1
@@ -346,14 +423,25 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             val uiTools = HashMap<String, UiItem.Tool>()
             // 整轮兜底用的「最后一次事件」时刻（见下面的 watchdog）。
             val lastEventNanos = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
+            // 这一轮是否已经收尾。看门狗线程投递的 uiLater 可能晚于 finally 才执行，
+            // 那时 session 上已经是下一轮的状态；没有它，判定会错杀刚开始的新一轮。
+            val turnOver = java.util.concurrent.atomic.AtomicBoolean(false)
+            // 正在等用户点「允许 / 拒绝」的审批数：这段静默是在等人，不是卡死。
+            val approvalsPending = java.util.concurrent.atomic.AtomicInteger(0)
+            // 已经请求过取消的时刻（0 = 还没请求）与「已提示过无法中断」标记：
+            // 取消落不下去时靠它们反复尝试并给用户一句说明。
+            val cancelRequestedAt = java.util.concurrent.atomic.AtomicLong(0)
+            val cancelWarned = java.util.concurrent.atomic.AtomicBoolean(false)
             // 危险命令的审批通道每轮重装：agent 实例跨轮复用，上一轮那张卡的 continuation
             // 绝不能留到这一轮再被点一次。卡片只 complete 这个 deferred，不走消息队列。
             agent.setCommandApprovalHandler(CommandApprovalHandler { request ->
                 val deferred = CompletableDeferred<CommandDecision>()
                 session.commandApprovals[request.id] = deferred
+                approvalsPending.incrementAndGet()
                 try {
                     deferred.await()
                 } finally {
+                    approvalsPending.decrementAndGet()
                     session.commandApprovals.remove(request.id)
                 }
             })
@@ -380,19 +468,56 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
             var lastRoundText = ""
             // 整轮兜底：30 秒流空闲由客户端自己断流；这里只管工具、摘要、审批等其他阶段长期无事件。
             val turnIdleNanos = java.util.concurrent.TimeUnit.MINUTES.toNanos(2)
+            // 派发子代理时放宽到这个量级：它跑在自己的上下文里（十几轮模型调用 + 一堆工具），
+            // 主流程整段时间收不到事件。仍然留一个兜底，防止子代理真卡死时这条对话永远不结束。
+            val dispatchIdleNanos = java.util.concurrent.TimeUnit.MINUTES.toNanos(10)
+            // 请求取消之后迟迟没有收尾（工具卡在不可中断的调用里）：多久提示用户一次。
+            val cancelGraceNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(60)
             val turnWatchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
                 Thread(runnable, "praxis-turn-watchdog").apply { isDaemon = true }
             }
             val watchdogTask = turnWatchdog.scheduleWithFixedDelay(
                 {
-                    val idle = System.nanoTime() - lastEventNanos.get()
-                    if (idle >= turnIdleNanos && session.generating && !session.canceling) {
+                    // 本轮已经收尾：任何迟到的判定都不能再落到下一轮头上（finally 里置位）。
+                    if (turnOver.get()) return@scheduleWithFixedDelay
+                    // 正在等用户点「允许 / 拒绝」：这段静默是人在看命令，不是卡死。
+                    if (approvalsPending.get() > 0) return@scheduleWithFixedDelay
+                    // 派发期间「没有事件」是正常状态：子代理的事件只进它自己的会话。
+                    // 拿它最近一次活动时刻续命，否则一个正常的 explorer 跑满两分钟就会被误杀。
+                    val dispatching = subAgents.isDispatching(session.id)
+                    val lastActivity = if (dispatching) {
+                        maxOf(lastEventNanos.get(), subAgents.lastDispatchActivityNanos(session.id))
+                    } else {
+                        lastEventNanos.get()
+                    }
+                    val limit = if (dispatching) dispatchIdleNanos else turnIdleNanos
+                    val idle = System.nanoTime() - lastActivity
+                    if (!session.canceling) {
+                        if (idle < limit) return@scheduleWithFixedDelay
+                        cancelRequestedAt.compareAndSet(0L, System.nanoTime())
                         uiLater {
-                            if (session.generating && !session.canceling) {
+                            if (!turnOver.get() && session.generating && !session.canceling) {
                                 session.timedOut = true
                                 session.cancelTurn?.invoke()
                                 session.canceling = true
                                 indicator.cancel()
+                            }
+                        }
+                    } else {
+                        // 已经请求过取消，但这一轮迟迟没有收尾：取消可能根本落不到
+                        //（工具阻塞在不看取消标记的调用里）。到宽限期再补一次取消并告知用户，
+                        // 否则界面会永远停在「正在取消...」，看起来像卡死。
+                        val since = cancelRequestedAt.get()
+                        if (since == 0L) {
+                            cancelRequestedAt.set(System.nanoTime())
+                        } else if (System.nanoTime() - since >= cancelGraceNanos &&
+                            cancelWarned.compareAndSet(false, true)
+                        ) {
+                            uiLater {
+                                if (!turnOver.get()) {
+                                    session.cancelTurn?.invoke()
+                                    notify("当前步骤无法立即中断，正在等待它返回；长时间没有响应可关闭该标签页后重开")
+                                }
                             }
                         }
                     }
@@ -716,7 +841,7 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                     uiLater { SubAgentTranscriptOpener.open(project, event.callId, type, auto = true) }
                                 }
                                 val key = event.callId.ifBlank { "${event.name}#$round" }
-                                pendingTools[key] = event.name to event.arguments
+                                pendingTools[key] = PendingTool(event.name, event.arguments, event.callId)
                                 val tool = UiItem.Tool(event.name, event.arguments, round, event.callId)
                                 // 写文件类工具：执行前先记下旧内容，执行后才能算 +/- 与 diff。
                                 tool.pendingFiles = writableFiles(project, event.name, event.arguments)
@@ -731,6 +856,10 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                                 // 子代理交回结论时这次派发才算结束，也才该离开「子代理执行中」。
                                 if (event.name == SUBAGENT_TOOL) {
                                     dispatchesRunning = (dispatchesRunning - 1).coerceAtLeast(0)
+                                    // 失败一律提醒：会话级失败已在收尾时弹过气泡，这里补的是
+                                    // 「会话根本没建起来」的那几种——参数写错、Chat 模式派 executor、
+                                    // 扫描闸门拒执行——它们此前只有一张容易漏看的失败卡片。
+                                    if (!event.ok) subAgents.notifyToolFailure(event.callId, event.content)
                                 }
                                 // 工具跑完就回到等待模型：下一轮要么继续调工具，要么给最终回答。
                                 val phase = if (dispatchesRunning > 0) {
@@ -948,7 +1077,10 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     // 不拼进正文——正文要逐字落盘并进入下一轮的请求前缀，追加一句话会让
                     // 界面看到的历史与磁盘上的历史不再一致（前缀缓存随之失效）。
                     if (stopNotice != null) {
-                        session.items += UiItem.Assistant(stopNotice.content.orEmpty())
+                        session.items += UiItem.Assistant(stopNotice.content.orEmpty()).also {
+                            // 框架说明：要显示，但整轮的操作行仍归最终回答。
+                            it.isNotice = true
+                        }
                     }
                     if (finalMessages.isNotEmpty()) {
                         session.messages.clear()
@@ -1039,8 +1171,11 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     it.usage = turnUsage
                 }
                 // 「工具已关闭」的说明同样落盘：finalReply 留空 = 既不算模型回复，
-                // 也不会改变这一轮的结算（前面的正式回答已经算过收尾）。
-                val stopNoticeRecord = stopNotice?.toStored(round = round)
+                // 也不会改变这一轮的结算（前面的正式回答已经算过收尾）；
+                // frameworkNotice 标记让它恢复后仍不抢整轮的操作行。
+                val stopNoticeRecord = stopNotice?.toStored(round = round)?.also {
+                    it.frameworkNotice = true
+                }
                 store.appendMessages(
                     session.id,
                     historyRecords + deferredTail +
@@ -1058,14 +1193,15 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 if (roundContent.isNotBlank()) {
                     recorder.add(StoredMessage.processText(roundContent.toString(), round))
                 }
-                pendingTools.forEach { (callId, tool) ->
+                pendingTools.forEach { (_, tool) ->
                     recorder.add(
                         StoredMessage.tool(
-                            name = tool.first,
-                            arguments = tool.second,
+                            name = tool.name,
+                            arguments = tool.arguments,
                             result = if (canceled) "已取消" else "未执行完成",
                             ok = false,
-                            callId = callId,
+                            // 只用真实 id，绝不把界面的合成键写成 toolCallId（见 [PendingTool]）。
+                            callId = tool.callId,
                             round = round,
                         ),
                     )
@@ -1116,14 +1252,13 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                 recorder.flushPending()
                 uiLater { session.messages += noticeInHistory }
                 uiLater {
-                    val current = view.text
-                    val target = if (current == null || current.text.isBlank()) {
-                        UiItem.Assistant(notice).also {
-                            session.items += it
-                            view.text = it
-                        }
-                    } else {
-                        current
+                    // 收尾提示必须单独成一条可见气泡：这一轮可能已经流出了过程正文
+                    //（工具调用前那段说明常带 isFinal=false 的正文）。旧实现只在当前气泡为空时才
+                    // 新建提示，遇到这种情况就把提示整个吞掉——只写进了历史，界面上看起来就是
+                    // 「没有任何提示地停住」。过程正文收在过程组里，不承载结论，另起一条不会打架。
+                    val target = UiItem.Assistant(notice).also {
+                        session.items += it
+                        view.text = it
                     }
                     // 整轮合计挂在这段收尾正文上：与落盘的 StoredUsage 同一份，重启前后一致。
                     stoppedUsage?.let { saved ->
@@ -1132,8 +1267,10 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                         target.seconds = saved.seconds
                         target.usage = saved.toLlmUsageOrNull()
                     }
-                    // 收尾提示不是模型回复：重建对话状态时据此回到 Stopped，而不是 Done。
-                    if (settledInCatch) target.finalReply = false
+                    // 收尾提示永远不是模型回复：重建对话状态时据此回到 Stopped，而不是 Done。
+                    // 不加 settledInCatch 条件——成功块已经结算、失败发生在收尾写盘时同样要走这里，
+                    // 否则磁盘上那条记录是 false、界面上这条却是 null，重启前后两副样子。
+                    target.finalReply = false
                     // 同一次对话里更早那段的 chip 一并撤掉：中断的这一轮也只留前面这一份合计。
                     keepOneUsagePerTurn(session.items)
                     // 本轮没有实测值，但发送前的估算仍然有效：落盘后重启至少不会退回空白环。
@@ -1141,6 +1278,10 @@ internal fun ChatModel.runTurn(session: UiSession, turn: QueuedTurn, view: Round
                     if (settledInCatch) turnState.finishStopped()
                 }
             } finally {
+                // 先立「本轮已结束」再收看门狗：cancel(false) 拦不住已经投递的 uiLater，
+                // 而下面那个 uiLater 会把 generating 置 false 并立刻起下一轮——
+                // 迟到的超时判定如果只看 generating，就会对着新一轮开火。
+                turnOver.set(true)
                 watchdogTask.cancel(false)
                 turnWatchdog.shutdownNow()
                 // 必须先摘通知器：下一轮在 startNextTurn 里会重新注册，

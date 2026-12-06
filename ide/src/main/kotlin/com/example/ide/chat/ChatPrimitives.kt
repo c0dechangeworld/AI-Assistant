@@ -193,6 +193,9 @@ internal object ActionIcons {
      * 12dp 下就成了一圈毛边。写死控制点后，Chrome 与 SvgIcon 两边的渲染结果一致。
      */
     const val CONTEXT = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M2.9 12C5.5 6.9 8.6 5.3 12 5.3c3.4 0 6.5 1.6 9.1 6.7-2.6 5.1-5.7 6.7-9.1 6.7-3.4 0-6.5-1.6-9.1-6.7z"/><circle cx="12" cy="12" r="2.7"/></svg>"""
+
+    /** 重试：一圈带箭头的回环，表示「再来一次」。 */
+    const val RETRY = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" $STROKE><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5V10h-5.5"/></svg>"""
 }
 
 /** 复制成功后的对勾停留时长；短到不干扰阅读，又足够让人看到反馈。 */

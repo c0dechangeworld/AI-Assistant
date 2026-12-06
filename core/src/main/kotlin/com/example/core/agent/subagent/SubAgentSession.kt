@@ -35,6 +35,22 @@ class SubAgentSession internal constructor(
     /** 本次会话的机器可读记账：改动文件、验证结果、最后一段结论。 */
     val trace = SubAgentTrace(type)
 
+    /**
+     * 本轮执行的失败原因；成功为 null。
+     *
+     * 派发那一路的异常被 [SubAgentDispatcher] 吞成了 `SubAgentResult.failed`，事件流里
+     * 不会有收尾信号：宿主只能靠这个字段回答「为什么停了」。子代理窗口的错误行与
+     * 失败通知都从这里取值——之前宿主拿到的永远是 null，那段提示等于死代码。
+     */
+    @Volatile
+    var failure: String? = null
+        private set
+
+    /** 记下本轮失败原因。只有派发方（[SubAgentDispatcher]）该调用：窗口与通知靠它收尾。 */
+    internal fun markFailed(reason: String) {
+        failure = reason
+    }
+
     /** 当前送给模型的完整历史（含 system）；恢复与继续都基于它。 */
     fun history(): List<Message> = messages.toList()
 
@@ -59,6 +75,8 @@ class SubAgentSession internal constructor(
      */
     fun stream(sink: (AgentStreamEvent) -> Unit = {}): SubAgentTrace {
         var latest: AgentResult? = null
+        // 每轮开始清掉上一轮的失败原因：会话可以被继续使用，上一轮失败不代表这一轮也失败。
+        trace.clearFailure()
         runBlocking {
             agent.runStream(messages.toList()).collect { event ->
                 trace.record(event)

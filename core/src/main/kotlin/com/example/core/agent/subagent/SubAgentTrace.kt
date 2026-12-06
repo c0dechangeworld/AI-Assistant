@@ -32,6 +32,25 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
         private set
 
     /**
+     * 这一轮为什么失败（模型报错、流超时、工具抛异常）；成功时为 null。
+     *
+     * 失败时事件流只会来一条 `Error`，不会有 `Complete`：不在这里记下来，
+     * 交给策略的只剩「没有结论」这种通用说法，真实原因（HTTP 状态码、超时秒数）就丢了。
+     */
+    var failure: String? = null
+        private set
+
+    /**
+     * 重置失败原因：每轮开始时清掉上一次的结论。
+     *
+     * 会话可以被继续使用（恢复、再派发），上一轮失败过不代表这一轮也失败；
+     * 不清会让一次成功的执行被报成「子代理执行失败」。
+     */
+    internal fun clearFailure() {
+        failure = null
+    }
+
+    /**
      * 成功执行过的「读了什么」摘要（工具名 + 关键参数），按先后顺序。
      *
      * 只给没有结论的兜底报告用：告诉编排器这 N 步到底扫过哪些文件/符号，
@@ -77,6 +96,8 @@ class SubAgentTrace internal constructor(val type: SubAgentType) {
                 answer = event.result.answer
                 steps = event.result.steps
             }
+            // 失败不是「无事发生」：记下原因，派发方据此上报，而不是让编排器以为什么都没跑。
+            is AgentStreamEvent.Error -> failure = event.message
             else -> Unit
         }
     }

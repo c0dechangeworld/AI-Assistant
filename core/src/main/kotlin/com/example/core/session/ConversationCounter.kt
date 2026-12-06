@@ -28,6 +28,8 @@ class ConversationCounter {
 
     /** 收下一条落盘记录；同一份历史必须按存储顺序依次喂入。 */
     fun accept(message: StoredMessage) {
+        // 框架说明（工具被关闭一类的注解）不是模型回复，也不代表对话状态变化。
+        if (message.frameworkNotice == true) return
         // ask_user 一执行本轮就收尾，模型在等用户拍板：答案属于同一次对话。
         // 被闸门拦下（executed=false）或执行失败（ok=false）的调用没有把选择交到用户手里，
         // 这一轮还在继续，不能把下一条用户消息当成答案。

@@ -24,6 +24,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
+ * 节点内子代理会话的生命周期出口。
+ *
+ * 三个节点各自起会话（id 前缀 `plan-` / `exec-` / `replan-`），与 `dispatch_subagent`
+ * 那条路一样需要落盘、刷子代理窗口。默认空实现：测试与旁路调用不受影响。
+ *
+ * 回调都在子代理的执行线程上（[onEvent] 每个事件一次），实现必须自己切到 UI 线程。
+ */
+data class SubAgentSessionHooks(
+    /** 会话建立（节点开始执行）时调用一次。 */
+    val onStarted: (SubAgentSession) -> Unit = {},
+    /** 会话的每一条事件（思考 / 正文 / 工具 / 收尾）都从这里过一遍。 */
+    val onEvent: (SubAgentSession, AgentStreamEvent) -> Unit = { _, _ -> },
+    /** 会话结束（成功、失败、取消）时调用一次。 */
+    val onClosed: (SubAgentSession) -> Unit = {},
+)
+
+/**
  * Plan 模式的 [Agent]：把 [PlanAndExecuteOrchestrator] 包成与主对话同一套接口。
  *
  * 为什么要这一层：UI 只认 [Agent]（`runStream` 出 [AgentStreamEvent]），而编排器是
@@ -38,12 +55,14 @@ import kotlinx.coroutines.runBlocking
  * @param context 子代理资源，三个节点共用。
  * @param state 本次运行的状态；由调用方按会话创建，便于恢复进度。
  * @param onPlanChanged 计划状态变化后的回调，由调用方负责落盘；与 `ReActAgent` 同一口径。
+ * @param sessionHooks 节点会话的落盘/窗口出口；不传时节点会话只活在主对话的转发流里。
  */
 class PlanAndExecuteAgent(
     private val context: SubAgentContext,
     private val state: PlanAndExecuteState = PlanAndExecuteState(),
     private val maxSteps: Int = DEFAULT_MAX_STEPS,
     private val onPlanChanged: (PlanSnapshot) -> Unit = {},
+    private val sessionHooks: SubAgentSessionHooks = SubAgentSessionHooks(),
 ) : Agent {
 
     /** 用户点停止时置位；sink 与节点循环都会检查它，命中即中断。 */
@@ -165,8 +184,18 @@ class PlanAndExecuteAgent(
                         sink = { event ->
                             // 取消后不再转发：下游已不需要进展，继续塞只会积压。
                             if (!canceled) events.trySend(event)
+                            // 同时喂给宿主的子代理账本：Plan 模式的节点会话也要落盘、刷窗口，
+                            // 否则「子代理做了什么」在重启后只剩主对话里那几段转发文本。
+                            activeSession?.let { session -> sessionHooks.onEvent(session, event) }
                         },
-                        onSession = { session -> activeSession = session },
+                        onSession = { session ->
+                            // 节点串行：上一条会话在下一个建立时就结束了，先让它收尾
+                            //（窗口的「执行中」要停、失败原因要送到宿主）。
+                            val previous = activeSession
+                            if (previous != null && previous !== session) sessionHooks.onClosed(previous)
+                            activeSession = session
+                            sessionHooks.onStarted(session)
+                        },
                     )
                     val result = orchestrator.run(maxSteps)
                     // 计划状态落盘：重建 agent（改设置、重启 IDE）后要能恢复「待确认」与进度。
@@ -197,6 +226,9 @@ class PlanAndExecuteAgent(
                     throw cancel
                 } catch (failure: Exception) {
                     // 节点异常同样要收尾，理由同上。
+                    // 顺手把原因挂回正在跑的会话：窗口与失败气泡靠它显示「为什么停了」，
+                    // 否则子代理页签只会停在完成态，看不出是崩了。
+                    activeSession?.markFailed("Plan 执行失败：${failure.message ?: failure.javaClass.simpleName}")
                     events.trySend(
                         AgentStreamEvent.Complete(
                             AgentResult(
@@ -208,6 +240,12 @@ class PlanAndExecuteAgent(
                         ),
                     )
                 } finally {
+                    // 最后一条会话没有「下一个」来替它收尾：在这里补上，
+                    // 否则子代理窗口会一直停在「执行中」。
+                    activeSession?.let { session ->
+                        activeSession = null
+                        sessionHooks.onClosed(session)
+                    }
                     events.close()
                 }
             }

@@ -410,6 +410,14 @@ internal sealed interface UiItem {
          * null = 旧数据或还没落盘对照，按 [isFinal] 推断。
          */
         var finalReply: Boolean? by mutableStateOf(null)
+
+        /**
+         * 框架补的说明（目前只有「本轮工具已关闭」），不是模型回答、也不是这一轮的结论。
+         *
+         * 它需要显示，但不能抢走整轮的操作行（复制 / 收藏 / 用量 / 耗时），
+         * 也不参与「整轮正文」的拼接。
+         */
+        var isNotice: Boolean = false
     }
 
     class Thinking(text: String, override val round: Int = 0) : UiItem {

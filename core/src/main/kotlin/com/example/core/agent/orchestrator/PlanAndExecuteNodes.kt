@@ -273,6 +273,10 @@ class ExecuteNode(
             // 用 advanceFromCurrent 而不是 advance：前面若还留着失败条目（[~]），
             // advance 会把游标拉回去，把刚做完的这一步又回退掉。
             state.advanceFromCurrent()
+        } else {
+            // 节点会话不经过 SubAgentDispatcher，失败原因得在这里挂回会话：
+            // 子代理窗口与失败气泡都靠它说清「这一跑到了哪里停」，否则窗口只会显示完成态。
+            session.markFailed(verdict.failure ?: "本步未通过验证")
         }
         // 成功与失败都要发：失败时条目停在 `[~]`，进度卡也要如实显示「试过但没成」。
         sink(AgentStreamEvent.PlanUpdated(state.planItems))

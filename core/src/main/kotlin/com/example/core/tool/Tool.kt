@@ -25,6 +25,10 @@ data class Tool(
             noNewInfo = output.noNewInfo,
             changes = output.changes,
         )
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        // 取消不是工具失败：吞掉它会变成一条正常的工具回执，循环接着再发一轮请求，
+        // 用户点了停止却还要多等一次模型调用。原样抛给 agent，由它按「已取消」收尾。
+        throw cancel
     } catch (failure: ToolFailure) {
         // 工具主动上报的失败（如命令退出码非 0）：内容原样回给模型，不加框架前缀。
         // 失败也要带上已经落地的改动：多文件补丁改到一半失败时，宿主仍需把它们列进变更列表。

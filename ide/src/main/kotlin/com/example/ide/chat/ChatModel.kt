@@ -626,7 +626,10 @@ internal class ChatModel(val project: Project) {
                 session.id,
                 SessionUiState(
                     queue = queue,
+                    // 两种暂停分开存：解除条件与提示文案不同（见 SessionUiState.pausedForAnswer）。
+                    // queuePaused 仍按「任一暂停」写，旧版本读到时行为与过去一致。
                     queuePaused = session.pausedForAnswer || session.queuePausedByStop,
+                    pausedForAnswer = session.pausedForAnswer,
                     approvals = approvals,
                     // 「已跳过」是界面结论：单独落盘，重启后不再靠同批未答去猜。
                     skippedAsks = session.items.mapNotNull {
@@ -715,8 +718,12 @@ internal class ChatModel(val project: Project) {
                 editorSnapshot = null,
             )
         }
+        // 两种暂停各自贴回：等回答的那张卡片重启后仍按「回答」处理（见 awaitingAnswer），
+        // 不能被折叠成「停止后暂停」——那会让卡前排队的那几句被当成答案发出去。
+        session.pausedForAnswer = state.pausedForAnswer
         // 恢复出来的队列一律不自动跑：点「插队」或再发一句才放行。
-        session.queuePausedByStop = state.queuePaused || session.queue.isNotEmpty()
+        session.queuePausedByStop = (state.queuePaused && !state.pausedForAnswer) ||
+            session.queue.isNotEmpty()
         nextQueuedTurnId = maxOf(nextQueuedTurnId, session.queue.maxOfOrNull { it.id + 1 } ?: 0)
     }
 
@@ -836,6 +843,8 @@ internal class ChatModel(val project: Project) {
                                     item.usage?.let { saved -> applyUsage(it, saved) }
                                     // 收尾提示（取消 / 失败）不是模型回复：标记留着，重建对话状态时据此回到 Stopped。
                                     it.finalReply = item.finalReply
+                                    // 框架说明（工具已关闭）：恢复后仍不抢整轮的操作行。
+                                    it.isNotice = item.frameworkNotice == true
                                 }
                                 renderedTexts[textKey(item.round, content)] = assistant
                                 session.items += assistant
@@ -848,6 +857,7 @@ internal class ChatModel(val project: Project) {
                                 already.isFinal = true
                                 item.usage?.let { saved -> applyUsage(already, saved) }
                                 item.finalReply?.let { already.finalReply = it }
+                                if (item.frameworkNotice == true) already.isNotice = true
                                 lastTextItem = already
                                 turnHasAnswer = true
                             }

@@ -76,6 +76,23 @@ class SessionUiStateTest {
     }
 
     @Test
+    fun `paused for answer is kept apart from paused by stop`(@TempDir dir: Path) {
+        // 两种暂停的解除条件不同：合并成一个布尔，重启后那张提问卡的保护就没了
+        //（卡片出现之前排队的消息会被当成答案发出去）。
+        val store = JsonlChatSessionStore(dir)
+        val meta = store.createSession("Chat 1")
+        store.writeUiState(meta.id, SessionUiState(pausedForAnswer = true))
+        store.close()
+
+        val reopened = JsonlChatSessionStore(dir)
+        val state = reopened.readUiState(meta.id)!!
+        assertTrue(state.pausedForAnswer)
+        // 停过（queuePaused）不能反推成等回答。
+        assertFalse(state.queuePaused)
+        reopened.close()
+    }
+
+    @Test
     fun `clear and delete remove ui state with the session`(@TempDir dir: Path) {
         val store = JsonlChatSessionStore(dir)
         val meta = store.createSession("Chat 1")

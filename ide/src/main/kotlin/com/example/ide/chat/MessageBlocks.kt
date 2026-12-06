@@ -78,8 +78,17 @@ internal sealed interface RenderUnit {
      * [showMeta] 为 false 时正文块不画底部操作行（复制 / 收藏 / 用量 / 耗时）：
      * 那一行会被拆成独立的 [AnswerMeta] 单元，排在本轮的归档卡之后
      * （见 [buildRenderUnits]，归档位置是「最终回复后、消耗时间前」）。
+     * 生成中的那一轮一律为 false：整轮收尾后才会由合并把唯一一排挂到最终回答上
+     * （见 [suppressRunningTurnMeta]）。
      */
-    class Single(val item: UiItem, val showMeta: Boolean = true) : RenderUnit {
+    class Single(
+        val item: UiItem,
+        val showMeta: Boolean = true,
+        /** 这一条是提问卡时：是否禁止它接管上一条回答的操作行（整轮已有更晚的最终回答）。 */
+        val suppressPreviousAnswerMeta: Boolean = false,
+        /** 这一条是整轮操作行的归属者时，复制/收藏用的整轮正文；null = 用条目自己的 text。 */
+        val metaText: String? = null,
+    ) : RenderUnit {
         override val lastItem: UiItem get() = item
         override val key: Any get() = item
     }
@@ -89,8 +98,15 @@ internal sealed interface RenderUnit {
      *
      * 单独成单元是为了让「子代理 / 本轮变更 / 任务进度」三张归档卡插进
      * 正文与它之间，而不是被它挡在下面。
+     *
+     * [copyText] 是整轮正文（各段最终回答拼接）：同一轮里可能先有一段报告、再提问、
+     * 最后才是结论，复制/收藏要以整轮为单位，而不是只拿最后一段。
      */
-    class AnswerMeta(val item: UiItem.Assistant, val owner: UiItem.User) : RenderUnit {
+    class AnswerMeta(
+        val item: UiItem.Assistant,
+        val owner: UiItem.User,
+        val copyText: String = item.text,
+    ) : RenderUnit {
         override val lastItem: UiItem get() = item
         // 与这条回答自己的 Single 单元必须区分：两者同时在列里。
         override val key: Any get() = AnswerMetaKey(item)
@@ -108,16 +124,21 @@ internal sealed interface RenderUnit {
         override val key: Any get() = TurnGapKey(owner)
     }
 
-    /** 本轮的全部过程内容：思考、过程说明、工具调用，合并为一个折叠组。 */
+    /**
+     * 本段的过程内容：思考、过程说明、工具调用，合并为一个折叠组（总览卡）。
+     *
+     * 一轮里模型可以停下来提问多次，回答不开启新一轮（见 startsRound）：
+     * buildRenderUnits 会在回答处分段 flush，**每段各出一张总览卡**，不跨段合并——
+     * 那一段的过程与调用/工具次数只属于它自己（见 [withTurnMetaMerged]）。
+     */
     class Process(
         val items: List<UiItem>,
         val owner: UiItem.User,
         val summary: String,
     ) : RenderUnit {
         override val lastItem: UiItem get() = items.last()
-        // 一轮里模型可以停下来提问多次，回答不开启新一轮（见 startsRound），
-        // 于是同一轮会切出好几段过程组：只用 owner 当 key 会让它们撞在一起。
-        // 补上本段第一条：段内条目增减不改它，跨段必然不同。
+        // 同一轮可能有多段过程组（每次停下来提问切一段），key 按「归属提问 + 本段第一条」
+        // 生成，两段之间才不撞 key。
         // 再包一层：这条提问自己也是一个 Single 单元、key 就是它本身，
         // 两个单元同时可见时裸用 owner 会撞 key（LazyColumn 抛异常，整列空白）。
         override val key: Any get() = ProcessKey(owner, items.first())
@@ -192,7 +213,8 @@ internal sealed interface RenderUnit {
  *
  * 判定边界：一条**开启新一轮**的用户提问之后、下一条同样性质的提问之前为一轮；
  * 轮内 isFinal 的助手正文是最终回复，保持可见，其余（思考、过程说明、工具调用、步骤提示）
- * 全部进同一个组，不拆成多块。streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
+ * 在同一段里进同一个组，不拆成多块；回答 ask_user 处的分段各自成组，不跨段合并。
+ * streaming 为 true 时最后一轮不折叠——生成过程中必须实时可见。
  *
  * 一轮 = 用户发一次请求 → 模型给出最终回复。ask_user 的回答不算新一轮
  * （见 [UiItem.User.startsRound]）：那一轮还没给出最终回复，归档要等真正的收尾。
@@ -202,6 +224,9 @@ internal sealed interface RenderUnit {
  * 归档时机：**会话一结束（生成停止）就并入消息流**，不等下一轮；正在生成的那一轮
  * 仍由输入框上方的三张卡负责。三张归档卡的位置固定在「最终回复之后、操作行之前」
  * （见 [RenderUnit.AnswerMeta]）；以提问卡收尾的轮次没有可锚定的最终回复，归档追加在段末。
+ *
+ * 操作行时机：只在**整轮收尾后**出现。生成期间循环可能还在继续（后面还有工具调用、
+ * 还有提问卡要答），此刻任何一段正文都不算这一轮的结论（见 [suppressRunningTurnMeta]）。
  *
  * @param archiveSource 归档采集用的完整条目流（未经 [keepPlanCards] 过滤）。进度归档必须
  *   看到那些被滤掉的进度更新，只靠 [items] 只能拿到「刚写出来」的那一份。
@@ -300,17 +325,41 @@ internal fun buildRenderUnits(
             if (archived.isNotEmpty()) archiveUnits += RenderUnit.RoundChanges(user, archived, anchor)
             if (plan != null) archiveUnits += RenderUnit.RoundProgress(user, plan, anchor)
         }
-        // 最终回复是这一段最后一条可视条目时，归档卡插在它与底部操作行之间：
-        // 正文 → 子代理 / 变更 / 进度 → 复制·收藏·用量·耗时。回答后面紧跟提问卡时不动，
-        // 由提问卡继续接管操作行（「问」和「答」不被拆开）。
-        val trailingAnswer = visible.lastOrNull()?.takeIf { it.isFinalAnswer() } as? UiItem.Assistant
-        val mergeArchives = archiveUnits.isNotEmpty() && trailingAnswer != null && user != null
-        visible.forEach { item ->
-            val cutMeta = mergeArchives && item === trailingAnswer
-            result += RenderUnit.Single(item, showMeta = !cutMeta)
-            if (cutMeta && trailingAnswer != null && user != null) {
+        // 同一轮只有一条最终回答拥有操作行：最后那条不是框架提示的最终回答。
+        // 提问前那段正文也是 isFinal（否则会被折进过程组），但整轮只留最后一处操作行。
+        val metaOwner = visible.asReversed().firstOrNull {
+            it is UiItem.Assistant && it.isFinal && !it.isNotice
+        } as? UiItem.Assistant
+        // 整轮可复制/收藏的正文：各段最终回答按顺序拼接（不含框架说明）。
+        val turnText = visible.filterIsInstance<UiItem.Assistant>()
+            .filter { it.isFinal && !it.isNotice && it.text.isNotBlank() }
+            .joinToString("\n\n") { it.text }
+        val copyText = turnText.ifBlank { metaOwner?.text.orEmpty() }
+        // 归档卡插在整轮归属者与它的操作行之间：正文 → 子代理 / 变更 / 进度 → 操作行。
+        val mergeArchives = archiveUnits.isNotEmpty() && metaOwner != null && user != null
+        visible.forEachIndexed { index, item ->
+            val cutMeta = mergeArchives && item === metaOwner
+            // 非归属者的最终回答不画自己的操作行（整轮只有一排）。
+            val intermediateFinal = item is UiItem.Assistant && item.isFinal && !item.isNotice &&
+                item !== metaOwner
+            // 提问卡只在「上一条最终回答就是整轮归属者」时接管操作行：
+            // 后面已经有新的最终回答时它让位，避免同一轮出现两排。
+            val previousFinal = visible.getOrNull(index - 1) as? UiItem.Assistant
+            val takesOverMeta = item is UiItem.Tool && item.name == "ask_user" &&
+                previousFinal != null && previousFinal === metaOwner
+            result += RenderUnit.Single(
+                item,
+                // 框架说明自带一行复制没有意义，也不该抢操作行。
+                showMeta = !cutMeta && !intermediateFinal &&
+                    !(item is UiItem.Assistant && item.isNotice),
+                suppressPreviousAnswerMeta = item is UiItem.Tool && item.name == "ask_user" &&
+                    !takesOverMeta,
+                // 操作行归这一条、或它下面的提问卡接管时，复制/收藏都取整轮正文。
+                metaText = if (item === metaOwner || takesOverMeta) copyText else null,
+            )
+            if (cutMeta && metaOwner != null && user != null) {
                 result += archiveUnits
-                result += RenderUnit.AnswerMeta(trailingAnswer, user)
+                result += RenderUnit.AnswerMeta(metaOwner, user, copyText)
             }
         }
         // 这一轮没有可锚定的最终回复（例如以提问卡收尾）：归档照旧追加在段末。
@@ -340,7 +389,123 @@ internal fun buildRenderUnits(
         }
     }
     flush(roundOver = false, live = true)
-    return result
+    // 一轮可能在「回答 ask_user」处被切段 flush：操作行/整轮正文必须按整轮再合并一次，
+    // 否则前半段的卡片会保住自己那排，最终回答又出一排。
+    val merged = result.mergePerTurnMeta()
+    // 生成中的那一轮还没走完 ReAct 循环：合并只看得见当下已有的条目，中途某段正文会
+    // 暂时当上「最后一条最终回答」而拿到操作行。等收尾再出——否则每段正文/每张答过的
+    // 提问卡后面都冒一排复制/收藏，看起来像这一轮已经结束了。
+    return if (streaming) merged.suppressRunningTurnMeta() else merged
+}
+
+/**
+ * 去掉「正在生成的那一轮」上的操作行（复制 / 收藏 / 用量 / 耗时）。
+ *
+ * 一轮的终点只有收尾时才确定：中途那段正文后面可能还有工具调用、还有提问卡要答。
+ * 所以生成期间整轮都不认操作行归属，等 [buildRenderUnits] 的 streaming 变 false
+ * （循环结束）再由整轮合并把唯一一排挂到最终回答上。
+ *
+ * 以「最后一条开启新一轮的提问」为界：更早的轮次已经收尾，那一排必须留着。
+ */
+private fun List<RenderUnit>.suppressRunningTurnMeta(): List<RenderUnit> {
+    val start = indexOfLast {
+        it is RenderUnit.Single && (it.item as? UiItem.User)?.startsRound() == true
+    }
+    if (start < 0) return this
+    return mapIndexedNotNull { index, unit ->
+        when {
+            index <= start -> unit
+            unit is RenderUnit.Single -> RenderUnit.Single(
+                unit.item,
+                showMeta = false,
+                // 提问卡也不能趁生成期间接管上一段正文的操作行。
+                suppressPreviousAnswerMeta = true,
+                metaText = null,
+            )
+            // 生成中的轮次不会有归档，也就不会有独立的操作行单元；真有就一并吞掉。
+            unit is RenderUnit.AnswerMeta -> null
+            else -> unit
+        }
+    }
+}
+
+/**
+ * 按「开启新一轮的提问」把单元切回一整轮，再合并操作行归属。
+ *
+ * [buildRenderUnits] 为了流式与归档会在回答处分段 flush；分段时看不到后半段的最终回答，
+ * 归属只能事后按整轮再算一遍。
+ */
+private fun List<RenderUnit>.mergePerTurnMeta(): List<RenderUnit> {
+    val starts = indices.filter { index ->
+        val unit = this[index]
+        unit is RenderUnit.Single && (unit.item as? UiItem.User)?.startsRound() == true
+    }
+    if (starts.isEmpty()) return withTurnMetaMerged()
+    val out = ArrayList<RenderUnit>(size + 4)
+    if (starts.first() > 0) out += subList(0, starts.first()).withTurnMetaMerged()
+    starts.forEachIndexed { index, start ->
+        val end = starts.getOrNull(index + 1) ?: size
+        out += subList(start, end).withTurnMetaMerged()
+    }
+    return out
+}
+
+/**
+ * 整轮合并：操作行只留一条（最后那条非框架提示的最终回答）。
+ *
+ * 提问前那段正文也是 isFinal（否则会被折进过程组），但它只是同一轮的过程；
+ * 复制/收藏取整轮正文（各段最终回答按顺序拼接），提问卡只在归属者就是它上一条回答时接管。
+ *
+ * 过程组（总览卡）不合并：每次停下来提问都是一次执行的收尾，那一段的过程、调用次数、
+ * 工具次数都归它自己的卡；把两段并成一张会把「问」和「答」之间的分界抹掉。
+ */
+private fun List<RenderUnit>.withTurnMetaMerged(): List<RenderUnit> {
+    val finals = filterIsInstance<RenderUnit.Single>()
+        .mapNotNull { it.item as? UiItem.Assistant }
+        .filter { it.isFinal && !it.isNotice }
+    val owner = finals.lastOrNull() ?: return this
+    // 整轮可复制/收藏的正文：各段最终回答按顺序拼接（不含框架说明）。
+    val copyText = finals.filter { it.text.isNotBlank() }
+        .joinToString("\n\n") { it.text }
+        .ifBlank { owner.text }
+    // 「提问卡能不能接管上一段正文的操作行」按整轮判：它前面那条必须是归属者。
+    var lastFinal: UiItem.Assistant? = null
+    return map { unit ->
+        when (unit) {
+            is RenderUnit.Single -> when (val item = unit.item) {
+                is UiItem.Assistant -> {
+                    if (item.isFinal && !item.isNotice) lastFinal = item
+                    RenderUnit.Single(
+                        item,
+                        // 框架说明永远不画操作行；非归属者的最终回答也不画（整轮只有一排）。
+                        showMeta = when {
+                            item.isNotice -> false
+                            item.isFinal -> item === owner && unit.showMeta
+                            else -> unit.showMeta
+                        },
+                        suppressPreviousAnswerMeta = unit.suppressPreviousAnswerMeta,
+                        metaText = if (item === owner) copyText else null,
+                    )
+                }
+                is UiItem.Tool -> {
+                    val takeover = item.name == "ask_user" && lastFinal === owner
+                    RenderUnit.Single(
+                        item,
+                        showMeta = unit.showMeta,
+                        suppressPreviousAnswerMeta = if (item.name == "ask_user") {
+                            !takeover
+                        } else {
+                            unit.suppressPreviousAnswerMeta
+                        },
+                        metaText = if (item.name == "ask_user" && takeover) copyText else null,
+                    )
+                }
+                else -> unit
+            }
+            is RenderUnit.AnswerMeta -> RenderUnit.AnswerMeta(unit.item, unit.owner, copyText)
+            else -> unit
+        }
+    }
 }
 
 /**
@@ -413,6 +578,12 @@ internal fun ItemContent(
     next: UiItem? = null,
     /** 是否画正文底部的操作行；false 表示由排在本轮归档卡之后的 AnswerMeta 单元接手。 */
     showMeta: Boolean = true,
+    /** 这一条是提问卡时，是否禁止接管上一条回答的操作行（整轮已有更晚的最终回答）。 */
+    suppressPreviousAnswerMeta: Boolean = false,
+    /** 整轮操作行归属者：复制/收藏用整轮正文（各段最终回答拼接）。 */
+    metaText: String? = null,
+    /** 「重试」入口：主对话传 [ChatModel.retryTurn]，子代理窗口不传。 */
+    onRetry: ((UiItem.Assistant) -> Unit)? = null,
 ) {
     val previousStage = previous?.let { stageOf(it) }
     val previousRound = previous?.round ?: 0
@@ -437,10 +608,15 @@ internal fun ItemContent(
         // 不跟着摘要行缩 8dp，否则同一列卡片会有一张窄出一截（两张卡还常常前后相邻）。
         val flushToEdges = item is UiItem.Tool &&
             (item.name == "ask_user" || item.name == TODO_WRITE_TOOL || item.commandApproval != null)
-        // 回答以提问卡收尾：卡片是这段话的延续（模型先讲完、再停下来问），
-        // 复制/用量那行操作区跟着卡片一起下移，中间不再夹一排按钮（见 AnswerMetaRow）。
+        // 回答以提问卡收尾、且整轮的操作行还归这条回答时，复制/用量那行跟着卡片下移，
+        // 中间不再夹一排按钮（见 AnswerMetaRow）。
+        // 后面已经出现新的最终回答时由整轮归属者接手（见 buildRenderUnits），
+        // 否则同一轮会出现两排复制/收藏/用量（token 与耗时本来就是整轮合计）。
         val answerBeforeAsk = (previous as? UiItem.Assistant)
-            ?.takeIf { it.isFinal && item is UiItem.Tool && item.name == "ask_user" }
+            ?.takeIf {
+                !suppressPreviousAnswerMeta && it.isFinal &&
+                    item is UiItem.Tool && item.name == "ask_user"
+            }
         Column(Modifier.fillMaxWidth().padding(start = if (flushToEdges) 0.dp else 8.dp)) {
             if (showRoundHeader) {
                 BasicText(
@@ -468,6 +644,8 @@ internal fun ItemContent(
                     // 后面紧跟提问卡时，操作行交给那张卡画在它自己下面；
                     // 本轮有归档卡时由 AnswerMeta 单元画在归档卡之后。
                     showMeta = showMeta && !(item.isFinal && next.isAskUserCard()),
+                    metaText = metaText,
+                    onRetry = onRetry,
                 )
                 is UiItem.Thinking -> ThinkingBlock(item)
                 is UiItem.Tool -> {
@@ -475,7 +653,12 @@ internal fun ItemContent(
                     if (answerBeforeAsk != null) {
                         Spacer(Modifier.height(6.dp))
                         // 缩进 8dp：这行属于正文，与正文左侧对齐，而不是与顶到边的卡片对齐。
-                        AnswerMetaRow(answerBeforeAsk, Modifier.padding(start = 8.dp))
+                        AnswerMetaRow(
+                            answerBeforeAsk,
+                            Modifier.padding(start = 8.dp),
+                            text = metaText ?: answerBeforeAsk.text,
+                            onRetry = onRetry,
+                        )
                     }
                 }
             }
@@ -501,6 +684,12 @@ internal fun ProcessGroupBlock(
     renderer: MarkdownBlockRenderer,
     askUser: AskUserActions,
     approvals: CommandApprovalActions,
+    /**
+     * 「重试」入口：展开的过程里也可能出现失败收尾提示，与主列表同一份实现。
+     *
+     * 放在 [onToggle] 之前：尾随 lambda 绑定的是最后一个参数，位置换了会把展开回调当重试用。
+     */
+    onRetry: ((UiItem.Assistant) -> Unit)? = null,
     onToggle: () -> Unit,
 ) {
     val expanded = unit.owner.processExpanded
@@ -536,6 +725,7 @@ internal fun ProcessGroupBlock(
                     renderer,
                     askUser,
                     approvals,
+                    onRetry = onRetry,
                 )
             }
         }
@@ -1003,6 +1193,10 @@ internal fun AssistantBlock(
     renderer: MarkdownBlockRenderer,
     /** 是否在正文下面画操作行。回答后面紧跟提问卡时由卡片接手（见 [ItemContent]）。 */
     showMeta: Boolean = true,
+    /** 复制/收藏用的整轮正文；null = 这条回答自己的 text。 */
+    metaText: String? = null,
+    /** 「重试」入口；null = 只回看（子代理窗口、历史只读场景）。 */
+    onRetry: ((UiItem.Assistant) -> Unit)? = null,
 ) {
     // 工具调用前的中间文本：排版与正文一致，但不进入最终回答的 Markdown 渲染。
     if (!item.isFinal) {
@@ -1058,28 +1252,45 @@ internal fun AssistantBlock(
             // 这里的复制常驻：最终回答是本轮最值得带走的内容，藏在悬停后容易找不到。
             if (showMeta) {
                 Spacer(Modifier.height(6.dp))
-                AnswerMetaRow(item)
+                // 整轮正文（各段最终回答拼接）：同一轮只有这一处复制/收藏。
+                AnswerMetaRow(item, text = metaText ?: item.text, onRetry = onRetry)
             }
         }
     }
 }
 
 /**
- * 最终回答底部的操作行：复制 / 星标 / 用量 / 耗时。
+ * 最终回答底部的操作行：复制 / 星标 /（失败轮）重试 / 用量 / 耗时。
  *
- * 单独抽出来是因为它不总是贴着正文：回答后面紧跟提问卡（ask_user）时，
- * 这段回答是**连着卡片**看完的，操作行夹在中间会把「问」和「答」隔开，
+ * 单独抽出来是因为它不总是贴着正文：回答后面紧跟一张**还没回答**的提问卡（ask_user）时，
+ * 这段回答是连着卡片看完的，操作行夹在中间会把「问」和「答」隔开，
  * 于是改由卡片画在它自己下面（见 [ItemContent]）。
+ * 卡片答过之后这一段只是本轮的过程，操作行回到最终回答下面——同一轮只留一排。
  */
 @Composable
-internal fun AnswerMetaRow(item: UiItem.Assistant, modifier: Modifier = Modifier) {
+internal fun AnswerMetaRow(
+    item: UiItem.Assistant,
+    modifier: Modifier = Modifier,
+    /** 复制/收藏的正文：整轮各段最终回答拼接；默认只取这条回答自己。 */
+    text: String = item.text,
+    /**
+     * 「重试」入口：由主对话传入（子代理窗口只读，不传）。
+     *
+     * 只在失败 / 超时 / 被取消的轮次出现（[UiItem.Assistant.finalReply] 为 false 的收尾提示）——
+     * 那一轮没有拿到模型的结论，用户多半想再来一次，不该让他把同一句话重新敲一遍。
+     */
+    onRetry: ((UiItem.Assistant) -> Unit)? = null,
+) {
     Row(
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CopyIconButton(item.text)
-        FavoriteStarButton(item.text)
+        CopyIconButton(text)
+        FavoriteStarButton(text)
+        if (onRetry != null && item.finalReply == false) {
+            MetaChip(icon = ActionIcons.RETRY, label = "重试", onClick = { onRetry(item) })
+        }
         if (item.tokens > 0 || item.seconds > 0) {
             TokenUsageChip(
                 promptTokens = item.promptTokens,

@@ -135,10 +135,14 @@ abstract class BaseOpenAiCompatibleClient(
         if (canceled) throw CancellationException(CANCELED_MESSAGE)
         val body = buildRequestBody(messages, tools)
 
-        val response = send(body)
+        val sent = send(body)
+        val response = sent.response
         if (response.statusCode() !in 200..299) {
-            val error = response.body().bufferedReader().readText().take(500)
-            throw RuntimeException("LLM API ${response.statusCode()}: $error")
+            // 错误正文只能读一次：字段退化时已经读过的那份必须带回来（见 [send]），
+            // 否则这里只能读到空串，用户看到的就是一条没有任何原因的 `LLM API 400: `。
+            val error = sent.errorText
+                ?: runCatching { response.body().bufferedReader().readText() }.getOrDefault("")
+            throw RuntimeException("LLM API ${response.statusCode()}: ${error.take(500)}")
         }
         // 停止可能恰好卡在「拿到响应、还没开始读」这一瞬：这里没有可关的流，直接放弃。
         if (canceled) {
@@ -302,19 +306,30 @@ abstract class BaseOpenAiCompatibleClient(
     private fun shouldDisableReasoning(): Boolean =
         reasoningOffSupported && config.reasoningEffort?.trim()?.lowercase() == "off"
 
-    private fun send(body: JsonObject): HttpResponse<InputStream> {
+    /**
+     * 发送请求，遇到「不认识的可选字段」时逐个退化重试。
+     *
+     * 返回的是「最后一次响应 + 它的错误正文（2xx 时为 null）」：响应流只能读一次，
+     * 字段退化时为了找 offending parameter 已经把它读掉了，若不留一份，调用方报错时就只剩空串
+     * （见 [streamEvents] 的 4xx 分支）。
+     */
+    private fun send(body: JsonObject): SentResponse {
         var response = post(body)
-        if (response.statusCode() in 200..299) {
-            if (body.has("reasoning") && reasoningAccepted == null) reasoningAccepted = true
-            return response
-        }
-        // 严格网关会拒绝不认识的字段（400/422）。每轮只删一个字段并重试：网关支持时请求体保持完整，
-        // 不支持时也不至于整轮失败。先看错误正文点了谁的名——多数网关会写明 offending parameter，
-        // 认不出来再按 [OPTIONAL_FIELDS] 的顺序退化（盲删会白白搞丢一轮的 usage 或思考内容）。
-        while (response.statusCode() in REJECTED_FIELD_STATUS) {
-            val named = complainedField(response, body)
-            val optional = named ?: OPTIONAL_FIELDS.firstOrNull { body.has(it) } ?: break
-            runCatching { response.body().close() }
+        while (true) {
+            if (response.statusCode() in 200..299) {
+                if (body.has("reasoning") && reasoningAccepted == null) reasoningAccepted = true
+                return SentResponse(response, null)
+            }
+            // 先读错误正文，再判断要不要退化：读完这一份流也就关掉了（readErrorText 用 use）。
+            val errorText = readErrorText(response)
+            // 408/429/5xx 已经在 [LlmHttp] 里重试过；走到这里还失败，说明不是字段问题，原样返回。
+            if (response.statusCode() !in REJECTED_FIELD_STATUS) return SentResponse(response, errorText)
+            // 严格网关会拒绝不认识的字段（400/422）。每轮只删一个字段并重试：网关支持时请求体保持完整，
+            // 不支持时也不至于整轮失败。先看错误正文点了谁的名——多数网关会写明 offending parameter，
+            // 认不出来再按 [OPTIONAL_FIELDS] 的顺序退化（盲删会白白搞丢一轮的 usage 或思考内容）。
+            val named = namedOptionalField(errorText, body)
+            val optional = named ?: OPTIONAL_FIELDS.firstOrNull { body.has(it) }
+                ?: return SentResponse(response, errorText)
             body.remove(optional)
             response = post(body)
             // 只有网关点了名、或摘掉它之后请求真的通了，才能断定「不支持该字段」；
@@ -326,21 +341,33 @@ abstract class BaseOpenAiCompatibleClient(
                 reasoningOffSupported = false
             }
         }
-        return response
+    }
+
+    /**
+     * 读错误正文的开头并关闭流；读不出来返回 null。
+     *
+     * 只读固定长度的头部：500 页的 HTML 错误页没必要整份读进内存，报给用户也只需要开头。
+     */
+    private fun readErrorText(response: HttpResponse<InputStream>): String? = runCatching {
+        response.body().bufferedReader(Charsets.UTF_8).use { reader ->
+            val buffer = CharArray(ERROR_HEAD_CHARS)
+            val count = reader.read(buffer)
+            if (count <= 0) "" else String(buffer, 0, count)
+        }
+    }.getOrElse {
+        runCatching { response.body().close() }
+        null
     }
 
     /** 从错误正文里找出被点名的可选字段；读不到或没点名时返回 null（交给固定顺序处理）。 */
-    private fun complainedField(response: HttpResponse<InputStream>, body: JsonObject): String? {
-        val error = runCatching {
-            response.body().bufferedReader(Charsets.UTF_8).use { reader ->
-                val buffer = CharArray(ERROR_HEAD_CHARS)
-                val count = reader.read(buffer)
-                if (count <= 0) "" else String(buffer, 0, count)
-            }
-        }.getOrDefault("").lowercase()
-        if (error.isEmpty()) return null
-        return OPTIONAL_FIELDS.firstOrNull { body.has(it) && error.contains(it.lowercase()) }
+    private fun namedOptionalField(errorText: String?, body: JsonObject): String? {
+        if (errorText.isNullOrEmpty()) return null
+        val lower = errorText.lowercase()
+        return OPTIONAL_FIELDS.firstOrNull { body.has(it) && lower.contains(it.lowercase()) }
     }
+
+    /** 一次发送的结果：最后一次响应，以及它的错误正文（已经读出来，调用方不必也不能再读流）。 */
+    private class SentResponse(val response: HttpResponse<InputStream>, val errorText: String?)
 
     private fun post(body: JsonObject): HttpResponse<InputStream> {
         val request = HttpRequest.newBuilder(URI.create(chatEndpoint))

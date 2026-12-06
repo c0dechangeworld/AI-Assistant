@@ -124,8 +124,16 @@ data class StoredApproval(
  */
 data class SessionUiState(
     val queue: List<QueuedTurnDraft> = emptyList(),
-    /** 队列被停止或等待回答而暂停；恢复后不自动跑，等用户手动放行。 */
+    /** 队列被停止而暂停；恢复后不自动跑，等用户手动放行。 */
     val queuePaused: Boolean = false,
+    /**
+     * 停在提问卡（ask_user）上等用户回答。
+     *
+     * 与 [queuePaused] 分开存：两者的解除条件与提示文案都不同。合并成一个布尔只能记住
+     * 「停过」，重启后那张卡片的保护（排在卡前的消息不能当答案发出去）就得靠条目猜。
+     * 老文件没有这一列，读出来是 false，与升级前行为一致。
+     */
+    val pausedForAnswer: Boolean = false,
     val approvals: List<StoredApproval> = emptyList(),
     /**
      * 被跳过的提问卡 callId。
@@ -139,7 +147,7 @@ data class SessionUiState(
     val updatedAt: Long = 0L,
 ) {
     val isEmpty: Boolean
-        get() = queue.isEmpty() && !queuePaused && approvals.isEmpty() &&
+        get() = queue.isEmpty() && !queuePaused && !pausedForAnswer && approvals.isEmpty() &&
             skippedAsks.isEmpty() && expanded.isEmpty()
 }
 

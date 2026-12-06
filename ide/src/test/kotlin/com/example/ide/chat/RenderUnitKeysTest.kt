@@ -60,7 +60,7 @@ class RenderUnitKeysTest {
     @Test
     fun `one round with three ask_user answers never collides`() {
         // 一轮里模型可以停多次（确认计划 → 确认下一步 → 再确认收尾），这些回答都不开启新一轮：
-        // 归属还是同一条提问，每段的过程组都要有各自的 key，否则整列渲染失败。
+        // 归属还是同一条提问，过程组按整轮合并成一张总览，unit key 仍必须唯一。
         val items = listOf(
             UiItem.User("做一下这个功能"),
             UiItem.Tool("ask_user", """{"question":"按这个计划执行吗？"}""", 1, "call_1")
@@ -82,15 +82,18 @@ class RenderUnitKeysTest {
 
         val units = buildRenderUnits(items, streaming = false)
 
-        assertTrue(units.count { it is RenderUnit.Process } >= 3, "三次停顿之间各有一段过程内容")
+        // 每次停顿把一轮切成一段，过程组各归各段，不跨段合并。
+        val process = units.filterIsInstance<RenderUnit.Process>()
+        assertEquals(listOf(2, 2, 1), process.map { it.items.size })
+        assertEquals("深度思考 + 1 次模型调用 + 2 次工具调用", process[0].summary)
+        assertEquals("深度思考 + 1 次模型调用", process[2].summary)
         val keys = units.map { it.key }
         assertEquals(keys.size, keys.distinct().size, "同一轮里多次回答，unit key 不能撞：$keys")
     }
 
     @Test
     fun `a round that stops to ask keeps one process group per segment`() {
-        // 真实会话里一轮最多停三次：分段归档 / 过程组都必须按段各自成单元，
-        // 不能因为「同一轮的归属提问只有一个」就把它们粘成一个 key。
+        // 同一轮被回答切段：每段各一张总览，段落之间由提问卡与间距分开。
         val items = listOf(
             UiItem.User("跑一下"),
             UiItem.Thinking("思考一", round = 1),
@@ -101,14 +104,14 @@ class RenderUnitKeysTest {
         )
 
         val units = buildRenderUnits(items, streaming = false)
-        val processes = units.filterIsInstance<RenderUnit.Process>()
+        val process = units.filterIsInstance<RenderUnit.Process>()
 
-        assertEquals(2, processes.size)
-        assertEquals(
-            processes.size,
-            processes.map { it.key }.distinct().size,
-            "同一轮的两段过程组必须能区分：${processes.map { it.key }}",
-        )
+        assertEquals(2, process.size)
+        assertEquals(listOf("思考一"), process[0].items.map { (it as UiItem.Thinking).text })
+        assertEquals(listOf("思考二"), process[1].items.map { (it as UiItem.Thinking).text })
+        // 各段只数自己的调用：第一段是思考 + 提问卡，第二段是思考 + 最终回答。
+        assertEquals("深度思考 + 1 次模型调用 + 1 次工具调用", process[0].summary)
+        assertEquals("深度思考 + 1 次模型调用", process[1].summary)
         assertTrue(units.any { it is RenderUnit.TurnGap }, "回答不画气泡，用一段间距分隔")
     }
 

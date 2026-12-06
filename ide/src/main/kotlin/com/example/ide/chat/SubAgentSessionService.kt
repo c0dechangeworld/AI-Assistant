@@ -13,6 +13,7 @@ import com.example.core.session.StoredUsage
 import com.example.core.session.toStored
 import com.example.core.tool.ToolFileChange
 import com.example.ide.settings.LlmSettings
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
@@ -50,6 +51,30 @@ class SubAgentSessionService(private val project: Project) : Disposable {
 
     /** 正在执行的会话 id；窗口据此显示「执行中」。 */
     private val running = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 父会话 → 最近一次子代理活动时刻（纳秒）。
+     *
+     * 子代理的事件走自己的会话，不进主对话的事件流：主流程的整轮看门狗
+     * 在派发期间收不到任何事件，只能靠这份心跳区分「子代理在动」与「真的卡死」。
+     * 按父会话记一份即可——同一条对话里派发是串行的，后一次派发覆盖前一次的时间戳。
+     */
+    private val dispatchActivity = ConcurrentHashMap<String, Long>()
+
+    /** 父会话 → 正在跑的子代理数：看门狗据此决定要不要放宽兜底阈值。 */
+    private val dispatchDepth = ConcurrentHashMap<String, Int>()
+
+    /** 子代理会话 id → 它的父会话 id：收尾时按它把 [dispatchDepth] 减回去。 */
+    private val dispatchParents = ConcurrentHashMap<String, String>()
+
+    /**
+     * 已经用气泡报过失败的子代理会话。
+     *
+     * 会话级失败在 [onDispatchClosed] 里报，主对话随后还会收到一条同一次失败的
+     * [AgentStreamEvent.ToolExecuted] 回执：这里记下 id，回执那条不再弹第二次
+     *（见 [notifyToolFailure]）。
+     */
+    private val failureNotified = ConcurrentHashMap.newKeySet<String>()
 
     /** 一轮执行的临时记账：输入了多少条、当前轮次、还没落盘的思考与过程文本。 */
     private val runs = ConcurrentHashMap<String, RunState>()
@@ -161,9 +186,46 @@ class SubAgentSessionService(private val project: Project) : Disposable {
         session: SubAgentSession,
         event: AgentStreamEvent,
     ) {
-        ensureSession(session, parentSessionId.orEmpty(), parentReadOnly)
+        val parent = parentSessionId.orEmpty()
+        ensureSession(session, parent, parentReadOnly)
+        // 每个事件都是「这条对话还在动」的证据：看门狗拿它续命，不会被正常的
+        // 十几轮探索误判成卡死（见主对话的整轮 watchdog）。
+        attachActivity(parent, session)
         handleEvent(session, event)
     }
+
+    /** 把会话挂到父对话的派发账上：心跳、深度计数（收尾时由 [onDispatchClosed] 减回去）。 */
+    private fun attachActivity(parent: String, session: SubAgentSession) {
+        dispatchActivity[parent] = System.nanoTime()
+        if (dispatchParents.putIfAbsent(session.id, parent) == null) {
+            dispatchDepth.merge(parent, 1, Int::plus)
+        }
+    }
+
+    /**
+     * 不经过派发工具的子代理会话接入点（Plan 模式的节点会话）。
+     *
+     * 与 [onDispatchEvent] 的区别只有「先没有事件可转发」：节点在 `session.stream(sink)`
+     * 里自己跑，事件随后经 `PlanAndExecuteAgent` 的 sessionHooks 喂进来。这里先把 header
+     * 与任务说明落盘，窗口在节点开始时打开才有内容可读，而不是先看到一页空态。
+     */
+    fun attachSession(parentSessionId: String?, session: SubAgentSession) {
+        val parent = parentSessionId.orEmpty()
+        // Plan 的执行节点必须能改文件（闸门在 plan → execute 的顺序上），只读标记恒为 false。
+        ensureSession(session, parent, parentReadOnly = false)
+        attachActivity(parent, session)
+    }
+
+    /**
+     * 子代理最近一次活动时刻（纳秒）；0 = 这条对话从没派发过。
+     *
+     * 主对话的整轮看门狗用它计算「真的空了多久」：派发期间主流程没有事件，
+     * 只有这里的时间戳在往前走（见 `ChatTurns` 的 watchdog）。
+     */
+    fun lastDispatchActivityNanos(parentSessionId: String): Long = dispatchActivity[parentSessionId] ?: 0L
+
+    /** 这条对话当前是否有子代理在跑：看门狗据此把兜底阈值放宽到派发量级。 */
+    fun isDispatching(parentSessionId: String): Boolean = (dispatchDepth[parentSessionId] ?: 0) > 0
 
     /** 派发结束（成功/失败/异常都会来一次）：窗口上的「执行中」要收回来。 */
     fun onDispatchClosed(session: SubAgentSession) {
@@ -173,7 +235,19 @@ class SubAgentSessionService(private val project: Project) : Disposable {
         }
         running.remove(session.id)
         turnUsage.remove(session.id)
-        notifyFinished(session.id, null)
+        // 这条对话没有在跑的子代理了：看门狗回到普通阈值。
+        dispatchParents.remove(session.id)?.let { parent ->
+            dispatchDepth.computeIfPresent(parent) { _, count -> (count - 1).takeIf { it > 0 } }
+        }
+        // 失败原因由 SubAgentDispatcher 挂回会话（见 SubAgentSession.failure）：
+        // 之前这里恒传 null，窗口的错误行与「执行失败」状态是死代码。
+        notifyFinished(session.id, session.failure)
+        session.failure?.let { reason ->
+            // 窗口跑完就会被收走，气泡是用户唯一还能看到「为什么停了」的地方。
+            // 只取首行并截断：失败原因里可能带着整段报错，气泡放不下。
+            failureNotified += session.id
+            notifyUser(project, "子代理执行失败：${brief(reason)}", NotificationType.WARNING)
+        }
         // 跑完就收走编辑区那一页：窗口是「看它现在在干什么」的，结论已经回到主对话的胶囊上，
         // 再占着一个标签页只会越积越多。会话本身不删，点胶囊随时能重新打开。
         // 只收「替用户自动打开」的那一页：用户自己点开过的不会在这里被抽走——他多半正读着结论
@@ -182,6 +256,24 @@ class SubAgentSessionService(private val project: Project) : Disposable {
             SubAgentTranscriptOpener.close(project, session.id)
         }
     }
+
+    /**
+     * 主对话的失败工具回执 → 气泡。
+     *
+     * 会话级失败已经在 [onDispatchClosed] 里报过，[callId] 命中已报名单时跳过（并把它消费掉，
+     * 同一个会话只提醒一次）；剩下的是「会话根本没建起来」的那几种——`type` / `task` 参数写错、
+     * Chat 模式派 executor、扫描闸门拒绝执行——它们此前只有一张容易被忽略的失败卡片。
+     */
+    fun notifyToolFailure(callId: String, content: String) {
+        if (callId.isNotBlank() && failureNotified.remove(callId)) return
+        val reason = brief(content)
+        if (reason.isBlank()) return
+        notifyUser(project, "子代理执行失败：$reason", NotificationType.WARNING)
+    }
+
+    /** 气泡文案：只取首行并截断，整段报错放不进通知，细节留给工具卡片与子代理窗口。 */
+    private fun brief(reason: String): String =
+        reason.lineSequence().firstOrNull().orEmpty().take(BRIEF_ERROR_CHARS)
 
     /**
      * 由一个事件推进记账。
@@ -509,10 +601,18 @@ class SubAgentSessionService(private val project: Project) : Disposable {
         turnUsage.clear()
         lastAnswerUsage.clear()
         lastUsage.clear()
+        dispatchActivity.clear()
+        dispatchDepth.clear()
+        dispatchParents.clear()
+        failureNotified.clear()
     }
 
     companion object {
+        /** 失败气泡里原因的截断长度：整段报错放不进通知，细节留给窗口与日志。 */
+        private const val BRIEF_ERROR_CHARS = 200
+
         fun getInstance(project: Project): SubAgentSessionService =
             project.getService(SubAgentSessionService::class.java)
     }
+
 }

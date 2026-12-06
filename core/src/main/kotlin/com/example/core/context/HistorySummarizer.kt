@@ -108,9 +108,15 @@ object HistorySummarizer {
             add(Message.user(INSTRUCTION))
         }
         // 摘要失败不应打断主流程，但必须留痕：过去这里静默吞异常，排查时完全看不到线索。
-        val response = runCatching { client.chat(request) }
-            .onFailure { LOG.log(Level.WARNING, "history summary failed", it) }
-            .getOrNull() ?: return null
+        // 取消要原样抛出：把它当成「摘要失败」继续跑，用户点了停止却会拿到一个正常收尾的回答。
+        val response = try {
+            client.chat(request)
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            LOG.log(Level.WARNING, "history summary failed", e)
+            return null
+        }
         val body = response.content?.trim().orEmpty()
         if (body.isEmpty()) return null
 

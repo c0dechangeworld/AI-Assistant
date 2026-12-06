@@ -261,13 +261,20 @@ internal fun MessageList(
                             next,
                             // 归档卡插在正文与操作行之间时，操作行由后面的 AnswerMeta 单元画。
                             showMeta = unit.showMeta,
+                            suppressPreviousAnswerMeta = unit.suppressPreviousAnswerMeta,
+                            metaText = unit.metaText,
+                            onRetry = model::retryTurn,
                         )
                         is RenderUnit.AnswerMeta -> AnswerMetaRow(
                             unit.item,
                             Modifier.padding(start = 8.dp),
+                            text = unit.copyText,
+                            onRetry = model::retryTurn,
                         )
-                        // 回答气泡不画时，用它把上一轮与新一 round 拉开。
-                        is RenderUnit.TurnGap -> Spacer(Modifier.height(12.dp))
+                        // 回答气泡不画时，用它把「停下来问」与「回答后继续」拉开一点。
+                        // 列表本身在两侧各留 8dp（verticalArrangement），这里只补 2dp：
+                        // 回答完的卡片收成一行摘要，再垫一大段空白会让人以为对话断开了。
+                        is RenderUnit.TurnGap -> Spacer(Modifier.height(2.dp))
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
                             previous,
@@ -276,6 +283,7 @@ internal fun MessageList(
                             renderer,
                             askUser,
                             approvals,
+                            onRetry = model::retryTurn,
                         ) {
                             val expand = !unit.owner.processExpanded
                             unit.owner.processExpanded = expand

@@ -754,13 +754,16 @@ private fun SubAgentMessageList(
                             approvals,
                             next,
                             showMeta = unit.showMeta,
+                            suppressPreviousAnswerMeta = unit.suppressPreviousAnswerMeta,
+                            metaText = unit.metaText,
                         )
                         // 子代理窗口的条目全是 Single（没有归档卡），这里只为穷尽分支。
                         is RenderUnit.AnswerMeta -> AnswerMetaRow(
                             unit.item,
                             Modifier.padding(start = 8.dp),
+                            text = unit.copyText,
                         )
-                        is RenderUnit.TurnGap -> Spacer(Modifier.height(12.dp))
+                        is RenderUnit.TurnGap -> Spacer(Modifier.height(2.dp))
                         is RenderUnit.Process -> ProcessGroupBlock(
                             unit,
                             previous,

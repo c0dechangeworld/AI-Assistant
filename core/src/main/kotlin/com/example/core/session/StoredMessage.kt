@@ -63,6 +63,11 @@ data class StoredMessage(
      * null = 普通提问，或旧数据（退回「前一张未答卡」）。
      */
     var answersCallId: String? = null,
+    /**
+     * 框架补的说明（如「本轮工具已关闭」）：要显示、要落盘，但不是模型回复，
+     * 不参与对话计数，也不抢整轮的操作行归属。
+     */
+    var frameworkNotice: Boolean? = null,
 ) {
     companion object {
         const val KIND_MESSAGE = "message"

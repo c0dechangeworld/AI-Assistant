@@ -28,7 +28,11 @@ import org.junit.jupiter.api.Test
  */
 class SubAgentDispatcherTest {
 
-    private class ScriptedClient(private val rounds: List<LlmResponse>) : LlmClient {
+    private class ScriptedClient(
+        private val rounds: List<LlmResponse>,
+        /** 非空时让请求直接失败：模拟网关报错（子代理路径必须把原因带回主线）。 */
+        private val failWith: String? = null,
+    ) : LlmClient {
         val requestedTools = mutableListOf<List<ToolSpec>>()
         val requests = mutableListOf<List<Message>>()
         private var call = 0
@@ -39,6 +43,7 @@ class SubAgentDispatcherTest {
         override fun chatStream(messages: List<Message>, tools: List<ToolSpec>): Flow<LlmStreamEvent> = flow {
             requestedTools += tools
             requests += messages
+            failWith?.let { throw IllegalStateException(it) }
             emit(LlmStreamEvent.Complete(rounds[call++]))
         }
     }
@@ -66,6 +71,20 @@ class SubAgentDispatcherTest {
         assertFalse("run_command" in names)
         // 派发工具本身也不能下发给子代理：否则一次派发就能递归出无限工作。
         assertFalse(DISPATCH_SUBAGENT_TOOL in names)
+    }
+
+    @Test
+    fun `model failure inside the subagent comes back with its reason`() {
+        // 失败时不会有 Complete：原因必须从 Error 事件带回来，否则编排器只看到
+        // 「没有结论、0 步」，真实状态码/超时秒数全丢，只能盲目重派一次。
+        val client = ScriptedClient(emptyList(), failWith = "LLM API 400: 模型名不对")
+        val dispatcher = SubAgentDispatcher(client, BUDGET, availableTools = { tools() })
+
+        val result = dispatcher.dispatch(SubAgentRequest(SubAgentType.EXPLORER, "看看 A.kt"))
+
+        assertFalse(result.ok)
+        assertTrue(result.failure.orEmpty().contains("LLM API 400"))
+        assertTrue(result.failure.orEmpty().contains("模型名不对"))
     }
 
     @Test

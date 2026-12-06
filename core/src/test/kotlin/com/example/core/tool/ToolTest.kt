@@ -2,6 +2,7 @@ package com.example.core.tool
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -24,6 +25,15 @@ class ToolTest {
         assertFalse(result.ok)
         // 不加 `Tool 'x' failed:` 前缀，模型看到的才是原始诊断。
         assertEquals("命令退出码 1：编译失败", result.content)
+    }
+
+    @Test
+    fun `rethrows cancellation instead of turning it into a tool failure`() {
+        // 取消被吞成一条普通的工具回执后，循环会拿着它再发一轮请求：
+        // 用户点了停止，却还要多等一次模型调用。
+        val tool = Tool(spec) { throw java.util.concurrent.CancellationException("本轮已取消") }
+
+        assertThrows(java.util.concurrent.CancellationException::class.java) { tool.execute("{}") }
     }
 
     @Test

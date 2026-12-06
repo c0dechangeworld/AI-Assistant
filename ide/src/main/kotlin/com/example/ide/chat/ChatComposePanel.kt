@@ -543,12 +543,21 @@ class ChatComposePanel(private val project: Project) {
 
 }
 
-/** 顶部气泡通知：与各处的提示同一套入口，不依赖 ChatModel。 */
-internal fun notifyUser(project: Project, message: String) {
+/**
+ * 顶部气泡通知：与各处的提示同一套入口，不依赖 ChatModel。
+ *
+ * [type] 默认 `INFORMATION`：失败与警告类提示（如子代理执行失败）传 `WARNING`，
+ * 否则所有气泡长得一样，用户分不出「提示」与「出事了」。
+ */
+internal fun notifyUser(
+    project: Project,
+    message: String,
+    type: NotificationType = NotificationType.INFORMATION,
+) {
     ApplicationManager.getApplication().invokeLater {
         NotificationGroupManager.getInstance()
             .getNotificationGroup("Praxis")
-            .createNotification(message, NotificationType.INFORMATION)
+            .createNotification(message, type)
             .notify(project)
     }
 }
